@@ -1,0 +1,8 @@
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- Nintendo Switch: two detached controllers beside a screen -->
+  <rect x="22" y="8" width="20" height="48" rx="4" fill="none" stroke="#ffffff" stroke-width="4"/>
+  <rect x="6" y="14" width="10" height="36" rx="5" fill="#ffffff"/>
+  <rect x="48" y="14" width="10" height="36" rx="5" fill="#ffffff"/>
+  <circle cx="11" cy="24" r="2.5" fill="#000000"/>
+  <circle cx="53" cy="40" r="2.5" fill="#000000"/>
+</svg>

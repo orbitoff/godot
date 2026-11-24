@@ -49,8 +49,17 @@
 #include <cstdio>
 #include <cstdlib>
 
-#ifdef WEB_ENABLED
+#if defined(WEB_ENABLED) || defined(SWITCH_ENABLED)
+// newlib (devkitA64) declares htons()/ntohs() in <arpa/inet.h> rather than <netinet/in.h>.
 #include <arpa/inet.h>
+#endif
+
+#if defined(SWITCH_ENABLED)
+// newlib has no `struct ipv6_mreq`; Horizon OS rejects the membership calls at runtime.
+struct ipv6_mreq {
+	struct in6_addr ipv6mr_multiaddr;
+	unsigned int ipv6mr_interface;
+};
 #endif
 
 // BSD calls this flag IPV6_JOIN_GROUP

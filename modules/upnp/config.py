@@ -1,5 +1,6 @@
 def can_build(env, platform):
-    return True
+    # miniupnpc requires `if_indextoname()`, which newlib does not provide on Horizon OS.
+    return platform != "switch"
 
 
 def configure(env):

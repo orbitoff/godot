@@ -30,7 +30,7 @@
 
 #include "file_access_unix_pipe.h"
 
-#if defined(UNIX_ENABLED)
+#if defined(UNIX_ENABLED) && !defined(SWITCH_ENABLED) // No FIFOs on Horizon OS.
 
 #include "core/string/ustring.h"
 

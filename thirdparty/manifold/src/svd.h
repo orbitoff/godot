@@ -28,6 +28,12 @@
 
 #include "manifold/common.h"
 
+// newlib's <ctype.h> defines `_S` as a character-class bit, which collides with the local
+// `Symmetric3x3 _S` below (Horizon OS / devkitA64 builds).
+#ifdef _S
+#undef _S
+#endif
+
 namespace {
 using manifold::mat3;
 using manifold::vec3;

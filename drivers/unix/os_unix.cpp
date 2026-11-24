@@ -72,7 +72,9 @@
 #include <uvm/uvm_extern.h>
 #endif
 
+#if !defined(SWITCH_ENABLED)
 #include <dlfcn.h>
+#endif
 #include <poll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -137,12 +139,18 @@ static void handle_interrupt(int sig) {
 }
 
 void OS_Unix::initialize_debugging() {
+#if defined(SWITCH_ENABLED)
+	// newlib provides <signal.h> declarations but no sigaction().
+	(void)old_action;
+	(void)&handle_interrupt;
+#else
 	if (EngineDebugger::is_active()) {
 		struct sigaction action;
 		memset(&action, 0, sizeof(action));
 		action.sa_handler = handle_interrupt;
 		sigaction(SIGINT, &action, &old_action);
 	}
+#endif // SWITCH_ENABLED
 }
 
 int OS_Unix::unix_initialize_audio(int p_audio_driver) {
@@ -157,7 +165,10 @@ void OS_Unix::initialize_core() {
 	FileAccess::make_default<FileAccessUnix>(FileAccess::ACCESS_RESOURCES);
 	FileAccess::make_default<FileAccessUnix>(FileAccess::ACCESS_USERDATA);
 	FileAccess::make_default<FileAccessUnix>(FileAccess::ACCESS_FILESYSTEM);
+#if !defined(SWITCH_ENABLED)
+	// FIFOs (`mkfifo`/`pipe`) do not exist on Horizon OS.
 	FileAccess::make_default<FileAccessUnixPipe>(FileAccess::ACCESS_PIPE);
+#endif
 	DirAccess::make_default<DirAccessUnix>(DirAccess::ACCESS_RESOURCES);
 	DirAccess::make_default<DirAccessUnix>(DirAccess::ACCESS_USERDATA);
 	DirAccess::make_default<DirAccessUnix>(DirAccess::ACCESS_FILESYSTEM);
@@ -542,17 +553,24 @@ Dictionary OS_Unix::get_memory_info() const {
 	}
 #endif
 
+#if !defined(SWITCH_ENABLED)
 	rlimit stackinfo = {};
 	getrlimit(RLIMIT_STACK, &stackinfo);
 
 	if (stackinfo.rlim_cur != 0) {
 		meminfo["stack"] = (int64_t)stackinfo.rlim_cur;
 	}
+#endif
 
 	return meminfo;
 }
 
 #if !defined(__GLIBC__) && !defined(WEB_ENABLED)
+#if defined(SWITCH_ENABLED)
+void OS_Unix::_load_iconv() {
+	// Horizon OS has no dynamic loader: iconv stays unavailable, callers report ERR_UNAVAILABLE.
+}
+#else
 void OS_Unix::_load_iconv() {
 #if defined(MACOS_ENABLED) || defined(IOS_ENABLED)
 	String iconv_lib_aliases[] = { "/usr/lib/libiconv.2.dylib" };
@@ -598,6 +616,7 @@ void OS_Unix::_load_iconv() {
 	}
 	_iconv_ok = gd_iconv_open && gd_iconv && gd_iconv_close && gd_locale_charset;
 }
+#endif // SWITCH_ENABLED
 #endif
 
 String OS_Unix::multibyte_to_string(const String &p_encoding, const PackedByteArray &p_array) const {
@@ -694,9 +713,9 @@ Dictionary OS_Unix::execute_with_pipe(const String &p_path, const List<String> &
 	}
 
 	Dictionary ret;
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(SWITCH_ENABLED)
 	// Don't compile this code at all to avoid undefined references.
-	// Actual virtual call goes to OS_Web.
+	// Actual virtual call goes to OS_Web / OS_Switch.
 	ERR_FAIL_V(ret);
 #else
 	// Create pipes.
@@ -783,6 +802,10 @@ Dictionary OS_Unix::execute_with_pipe(const String &p_path, const List<String> &
 }
 
 int OS_Unix::_wait_for_pid_completion(const pid_t p_pid, int *r_status, int p_options, pid_t *r_pid) {
+#if defined(SWITCH_ENABLED)
+	// There are no child processes on Horizon OS.
+	ERR_FAIL_V_MSG(ECHILD, "waitpid() is not available on Horizon OS.");
+#else
 	while (true) {
 		pid_t pid = waitpid(p_pid, r_status, p_options);
 		if (pid != -1) {
@@ -800,9 +823,14 @@ int OS_Unix::_wait_for_pid_completion(const pid_t p_pid, int *r_status, int p_op
 		}
 		return error;
 	}
+#endif // SWITCH_ENABLED
 }
 
 bool OS_Unix::_check_pid_is_running(const pid_t p_pid, int *r_status) const {
+#if defined(SWITCH_ENABLED)
+	// Nothing can be running: the platform cannot spawn processes.
+	ERR_FAIL_V_MSG(false, "Process management is not available on Horizon OS.");
+#endif
 	const ProcessInfo *pi = process_map->getptr(p_pid);
 
 	if (pi && !pi->is_running) {
@@ -839,9 +867,9 @@ bool OS_Unix::_check_pid_is_running(const pid_t p_pid, int *r_status) const {
 }
 
 Error OS_Unix::execute(const String &p_path, const List<String> &p_arguments, String *r_pipe, int *r_exitcode, bool read_stderr, Mutex *p_pipe_mutex, bool p_open_console) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(SWITCH_ENABLED)
 	// Don't compile this code at all to avoid undefined references.
-	// Actual virtual call goes to OS_Web.
+	// Actual virtual call goes to OS_Web / OS_Switch.
 	ERR_FAIL_V(ERR_BUG);
 #else
 	if (r_pipe) {
@@ -913,9 +941,9 @@ Error OS_Unix::execute(const String &p_path, const List<String> &p_arguments, St
 }
 
 Error OS_Unix::create_process(const String &p_path, const List<String> &p_arguments, ProcessID *r_child_id, bool p_open_console) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(SWITCH_ENABLED)
 	// Don't compile this code at all to avoid undefined references.
-	// Actual virtual call goes to OS_Web.
+	// Actual virtual call goes to OS_Web / OS_Switch.
 	ERR_FAIL_V(ERR_BUG);
 #else
 	pid_t pid = fork();
@@ -958,6 +986,9 @@ Error OS_Unix::create_process(const String &p_path, const List<String> &p_argume
 }
 
 Error OS_Unix::kill(const ProcessID &p_pid) {
+#if defined(SWITCH_ENABLED)
+	ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Process management is not available on Horizon OS.");
+#else
 	int ret = ::kill(p_pid, SIGKILL);
 	if (!ret) {
 		//avoid zombie process
@@ -965,6 +996,7 @@ Error OS_Unix::kill(const ProcessID &p_pid) {
 		_wait_for_pid_completion(p_pid, &st, 0);
 	}
 	return ret ? ERR_INVALID_PARAMETER : OK;
+#endif // SWITCH_ENABLED
 }
 
 int OS_Unix::get_process_id() const {
@@ -1002,6 +1034,10 @@ String OS_Unix::get_locale() const {
 }
 
 Error OS_Unix::open_dynamic_library(const String &p_path, void *&p_library_handle, GDExtensionData *p_data) {
+#if defined(SWITCH_ENABLED)
+	p_library_handle = nullptr;
+	ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Dynamic libraries are not available on Horizon OS.");
+#else
 	String path = p_path;
 
 	if (FileAccess::exists(path) && path.is_relative_path()) {
@@ -1030,16 +1066,25 @@ Error OS_Unix::open_dynamic_library(const String &p_path, void *&p_library_handl
 	}
 
 	return OK;
+#endif // SWITCH_ENABLED
 }
 
 Error OS_Unix::close_dynamic_library(void *p_library_handle) {
+#if defined(SWITCH_ENABLED)
+	ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Dynamic libraries are not available on Horizon OS.");
+#else
 	if (dlclose(p_library_handle)) {
 		return FAILED;
 	}
 	return OK;
+#endif // SWITCH_ENABLED
 }
 
 Error OS_Unix::get_dynamic_library_symbol_handle(void *p_library_handle, const String &p_name, void *&p_symbol_handle, bool p_optional) {
+#if defined(SWITCH_ENABLED)
+	p_symbol_handle = nullptr;
+	ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Dynamic libraries are not available on Horizon OS.");
+#else
 	const char *error;
 	dlerror(); // Clear existing errors
 
@@ -1052,6 +1097,7 @@ Error OS_Unix::get_dynamic_library_symbol_handle(void *p_library_handle, const S
 		return ERR_CANT_RESOLVE;
 	}
 	return OK;
+#endif // SWITCH_ENABLED
 }
 
 Error OS_Unix::set_cwd(const String &p_cwd) {

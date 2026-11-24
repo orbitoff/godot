@@ -1,0 +1,772 @@
+# deko3d / Nintendo Switch platform port — implementation plan
+
+Target tree: this checkout (`HEAD` = `c51ff06e88`, Godot 4.8 `beta`, detached).
+Host toolchain: `C:\Development\devkitPro` (devkitA64 `aarch64-none-elf-gcc 16.1.0`, `libnx` with
+`libdeko3d.a` / `libdeko3dd.a`, `tools/bin/{uam,elf2nro,nacptool,build_romfs,nxlink}.exe`).
+This plan adds **`platform/switch`** (OS/DisplayServer/input/audio/export) and
+**`drivers/deko3d`** (a `RenderingDeviceDriver` + swapchain) and the **shader pipeline** that turns
+Godot's RD shaders into deko3d `DKSH` modules.
+
+Nothing in this plan exists in the tree yet: `platform/` has only android, ios, linuxbsd, macos,
+visionos, web, windows.
+
+---
+
+## 0. TL;DR
+
+| | |
+|---|---|
+| Goal | Godot 4.8 templates running on Horizon OS (homebrew NRO) with the **Mobile** renderer over deko3d; Forward+ after. |
+| Not a goal | Editor on device, Vulkan/OpenGL on device, upstream merge (see §2). |
+| Shape | `platform/switch` (new platform, own build system glue) + `drivers/deko3d` (new RD backend) + editor-side shader baker plugin (`uam` runs **on the PC at export**, no compiler on device). |
+| Biggest risk | Not the driver — it is `uam` accepting the GLSL that Godot's RD shaders transpile to. Gate **P1.5** settles it on the PC before any driver work. |
+| MVP | 2D/canvas + Mobile 3D in a `.nro` at 720p handheld / 1080p docked, audio, input, export from the PC editor. |
+| Effort | ~26–36 dev-weeks to full parity; ~16–20 to MVP (one engineer, already fluent in Godot's RD). |
+
+Milestones (each is a demonstrable artefact, not a code milestone):
+
+- M1 `scons platform=switch` produces a `.nro` that boots, logs to `nxlink` **and** to
+  `sdmc:/switch/godot/logs/godot.log` (nxlink cannot download files; the SD log is the fallback).
+- M2 Same NRO opens a window, reads input, plays audio, and presents a deko3d **clear** at display rate.
+- M3 Export from the PC editor works (NRO + PCK).
+- M4 A 2D project (Control nodes, textures, fonts) renders correctly.
+- M5 A 3D Mobile project renders a scene with shadows, sky and post-processing.
+- M6 Forward+ boots (compute path, clustered lighting).
+- M7 Dock/undock, suspend/resume, 60 fps budget met on a shipping project.
+
+---
+
+## 1. Verified starting point (checked on this machine, not assumed)
+
+1. **Toolchain works and links deko3d.** A trivial `libnx` + `deko3d` program compiles and links with:
+   ```
+   aarch64-none-elf-gcc -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -D__SWITCH__ \
+       -I$DEVKITPRO/libnx/include -c t.c
+   aarch64-none-elf-gcc -specs=$DEVKITPRO/libnx/switch.specs ... -lnx -ldeko3d
+   ```
+   C++20 + `-fexceptions` also compiles (relevant only if we ever build SPIRV-Cross/uam for aarch64).
+2. **`uam` works and emits DKSH.** `uam.exe -s frag -o out.dksh in.glsl` on `#version 460` GLSL produced a
+   valid `DKSH` blob (512 bytes). `uam` accepts `vert, tess_ctrl, tess_eval, geom, frag, comp` and *only* GLSL
+   (no SPIR-V, no runtime compilation — by design, per deko3d's FAQ).
+3. **deko3d in this libnx is a full API**: `DkDevice/DkQueue/DkCmdBuf/DkMemBlock/DkSwapchain/DkImage/
+   DkSampler`, `dkCmdBufPushConstants`, `dkCmdBufBindUniformBuffers/StorageBuffers/Textures/Images`,
+   `dkCmdBuf{Bind}Image/SamplerDescriptorSet`, `dkMakeTextureHandle`, `dkCmdBufBarrier`,
+   `dkFence`, `dkCmdBufReportCounter`, 8 render targets, 32 vertex attributes, 16 vertex buffer slots.
+   Formats include `Z24S8`, `ZF32_X24S8`, `RGBA8_Unorm_sRGB`, BC1–BC7 (incl. sRGB), ASTC (incl. sRGB), ETC2.
+4. **`portlibs/switch` is empty** — no prebuilt zlib/libpng/freetype/etc. Everything must come from Godot's
+   bundled `thirdparty/` (builtin) and modules must not require system libs.
+5. **`drivers/unix` is compiled for every platform but its content is `#ifdef UNIX_ENABLED`**
+   (`drivers/unix/os_unix.cpp:33`). So Switch can `#define UNIX_ENABLED` and reuse
+   `OS_Unix`, `FileAccessUnix`, `DirAccessUnix`, `ThreadPosix`, `IPUnix`, `NetSocketUnix` — exactly what
+   Android does (`platform/android/detect.py:303`).
+6. **RD backend surface is 152 pure virtuals** (`servers/rendering/rendering_device_driver.h`); the shader
+   container format is a required virtual (`get_shader_container_format()`, line 961). `DisplayServer` has 45
+   pure virtuals, `OS` 28 (many already satisfied by `OS_Unix`).
+7. **Export-time shader baking is a first-class extension point**: `editor/shader/shader_baker/`
+   (`shader_baker_export_plugin{,_platform_vulkan,_platform_metal,_platform_d3d12}`), selected by the export
+   feature `shader_baker` + the project setting `rendering/rendering_device/driver`
+   (`editor/export/shader_baker/shader_baker_export_plugin.cpp:60`). Registration happens in
+   `editor/editor_node.cpp:9688` behind `VULKAN_ENABLED`/`D3D12_ENABLED`/`METAL_ENABLED`; sources are added in
+   `editor/shader/shader_baker/SCsub`. A `deko3d` platform plugin slots in exactly there.
+8. **SPIRV-Cross already emits what `uam` needs.** `thirdparty/spirv-cross/spirv_glsl.hpp:99`
+   (`vulkan_semantics = false`, the default) makes bindings plain `layout(binding = N)`, and
+   `spirv_glsl.cpp:3009-3025` emits specialization constants as `#ifndef SPIRV_CROSS_CONSTANT_ID_n /
+   #define … / #endif` + `const T name = MACRO;` — i.e. a **textual, deterministic** handle on both spec
+   constants and bindings, at bake time. `emit_push_constant_as_uniform_buffer = true` (`:120`) turns push
+   constants into a UBO, which is what deko3d can actually bind.
+9. **devkitA64 ships PIC archives** under `aarch64-none-elf/lib/pic` and
+   `lib/gcc/aarch64-none-elf/<ver>/pic`. They must be searched first, otherwise linking fails with
+   `read-only segment has dynamic relocations`: the default `libstdc++.a` objects are non-PIC and
+   place `__cxxabiv1::__class_type_info`'s vtable in `.rodata`, which `switch.specs`' `-z text`
+   rejects. This is the single most important build-integration detail of the port.
+10. **newlib gaps that matter** (devkitA64 GCC 16.1.0): no `<sys/mman.h>`, `<dlfcn.h>`,
+   `<syslog.h>`, `<execinfo.h>`, `<termios.h>`, `<sys/un.h>`, `<ifaddrs.h>`; symbols declared but
+   missing at link time: `pipe`, `fork`, `execvp`, `waitpid`, `mkfifo`, `sysconf`, `sigaction`,
+   `posix_memalign`, `pthread_setname_np`, `if_indextoname`, `getrlimit`; `_POSIX_VERSION` is not
+   defined. Present and working: `clock_gettime(CLOCK_MONOTONIC)`, `gettimeofday`, `nanosleep`,
+   `pthreads`, POSIX semaphores, BSD sockets, `opendir/readdir`, `isatty`, `kill(getpid())`.
+11. **All 32 `constant_id` sites in the RD shaders are `bool`/`uint` used in conditionals**
+   (`scene_forward_mobile_inc.glsl:58-60,236`, `scene_forward_clustered_inc.glsl:64-65,162`,
+   `tonemap_mobile.glsl:63-80`, `blur_raster.glsl:49-50`, `gi.glsl:17-19`, `cluster_render.glsl:74`,
+   `canvas_uniforms_inc.glsl:86`). None is used as an array size or a `switch` label — this is what makes
+   §4.D (spec constants → UBO) viable.
+
+---
+
+## 2. Scope, and the one thing to decide up front
+
+**In scope:** Horizon OS homebrew (`.nro`), docked/handheld, one window, HID (Joy-Con/Pro/touch), audren
+audio, `sdmc:` file system, PC-side export, Mobile then Forward+ renderers, 2D/canvas.
+
+**Out of scope (v1):** editor on device (memory + no keyboard), GDExtension `dlopen`, C#/Mono, video
+decoding (needs a portlib), MIDI/accessibility, Vulkan/OpenGL drivers on device, `library` builds.
+
+**Upstream:** godotengine/godot will not accept a Switch platform (precedent: PR #88747 closed as
+"reverse engineering / legal / niche"). Therefore this lives as a **fork with a self-contained
+`platform/switch` + `drivers/deko3d` + a small, enumerated set of edits to shared files** (§4.F lists
+every one of them). Keep the shared-file diff to a minimum so rebases stay cheap; prefer `#ifdef
+DEKO3D_ENABLED` / build-option gating over behavioural changes.
+
+---
+
+## 3. Architecture
+
+### A. Layering
+
+```
+main/main.cpp ──► DisplayServerSwitch ──► RenderingContextDriverDeko3D ──► RenderingDeviceDriverDeko3D
+                        │                        (DkDevice, DkQueue,                 (the 152 virtuals)
+                        │                         NWindow → DkSwapchain)
+                        ├── OS_Switch : OS_Unix (files, threads, time, dirs, net via libnx devoptab)
+                        ├── Input: libnx hid (+ touch, + swkbd)
+                        └── AudioDriverSwitch (audren)
+```
+
+The RD layer is driver-only: **no changes to `servers/rendering/renderer_rd/**`** in the MVP. Everything
+Godot needs that deko3d lacks is emulated inside `drivers/deko3d` (render passes, subpasses, semaphores,
+query pools, layout transitions).
+
+### B. Build-system integration (minimal, enumerated)
+
+| File | Change |
+|---|---|
+| `SConstruct` | add `opts.Add(BoolVariable("deko3d", "Enable the deko3d rendering driver on supported platforms", False))` next to `vulkan`/`d3d12`/`metal` (~line 206); add `env["deko3d"] = False` in the "rendering_device disabled" block (~line 726); `env.Append(CPPDEFINES=["DEKO3D_ENABLED"])` next to `RD_ENABLED` (~line 719). |
+| `drivers/SCsub` | `if env["deko3d"]: (validate "deko3d" in env["supported"]; SConscript("deko3d/SCsub"))` — same shape as the `d3d12` block at line 49. |
+| `editor/shader/shader_baker/SCsub` | `if env["deko3d"]: env.add_source_files(env.editor_sources, "shader_baker_export_plugin_platform_deko3d.cpp")` |
+| `editor/editor_node.cpp` | `#ifdef DEKO3D_ENABLED` block registering `ShaderBakerExportPluginPlatformDeko3D` (~line 9698). |
+| `main/main.cpp` | `#ifdef DEKO3D_ENABLED available_drivers.push_back("deko3d");` inside the `forward_plus`/`mobile` block (~line 2604). |
+| `platform/SCsub`, `SConstruct` platform scanning | **no change** — platforms are auto-discovered from `platform/*/detect.py` (`SConstruct:77`). |
+
+`platform/switch/detect.py::get_flags()` returns
+`{"arch": "arm64", "target": "template_release", "vulkan": False, "opengl3": False, "deko3d": True,
+"rendering_device": True, "use_static_cpp": True, "supported": ["deko3d"]}` — this is how a new platform
+turns off the drivers it cannot build, with no edits to `drivers/SCsub`'s existing blocks.
+
+### C. Memory model (the thing that decides whether this is fast or dies)
+
+deko3d gives *unified* memory: one `DkMemBlock` is both CPU- and GPU-addressable, `buffer_map()` is
+`dkMemBlockGetCpuAddr()+offset`, `buffer_get_device_address()` is `dkMemBlockGetGpuAddr()+offset`. But
+**each memblock consumes OS bookkeeping** (nvmap handle + GPU mapping), and Godot creates thousands of
+buffers/textures. So:
+
+- `deko3d::MemoryManager`: large `DkMemBlock` arenas (64 MiB steps, `CpuUncached|GpuCached` for data,
+  `Code` blocks for shaders, `Image` blocks for images), with a suballocator (offset allocator, same idea
+  as `thirdparty/offset_allocator` used by Metal). BufferID/TextureID = `{block, offset, size}`.
+- Never free a `Code` block (deko3d cannot reuse code-segment mappings), reuse it — same conclusion the
+  halo port reached.
+- Keep `DK_SHADER_CODE_UNUSABLE_SIZE` (0x400) free at the end of code blocks and align shaders to 0x100.
+- `buffer_persistent_map_advance()` / dynamic buffers: Godot's dynamic buffer path exists; map it onto
+  per-frame ring slices inside one arena (no re-upload of the whole buffer).
+
+### D. Shader pipeline (the risky part) — decided
+
+Chain, all on the **PC at export time**:
+
+```
+RD GLSL (glslang, existing ShaderRD::compile_stages)  →  SPIR-V  →  SPIRV-Cross(vulkan_semantics=false,
+emit_push_constant_as_uniform_buffer=true)  →  GLSL 460  →  binding flatten + spec-constant rewrite
+→  uam.exe  →  DKSH  →  RenderingShaderContainerDeko3D  →  shader_cache in the PCK
+Runtime: RenderingDeviceDriverDeko3D::shader_create_from_container() just copies DKSH into code memory
+and builds a DkShader. No compiler, no hitches, no libuam on device.
+```
+
+Why not the alternative (compile on device with `libuam.a`, as the Halo/Sonic ports do): it needs uam
+cross-built for aarch64 (meson + patched Mesa), adds ~5–8 MB to the NRO, and costs 85–236 ms per shader on
+a real console. Keep it as an *optional* later optimisation, not as the first design.
+
+Two rewrites inside `RenderingShaderContainerDeko3D::set_code_from_spirv()`:
+
+1. **Bindings.** deko3d has flat, per-stage slots (16 UBO, 16 SSBO, 32 combined samplers, 8 images) and
+   no `set`. Build the per-stage map from the container's reflection (`ReflectionBindingData`:
+   `type`, `binding`, `stages`, `texture_type`) and rewrite `layout(binding = b) uniform …` into
+   `layout(binding = N)` where `N` is the dense per-stage slot. Emit the map into the container footer;
+   `uniform_set_create()` inverts it.
+2. **Specialization constants.** Replace, per shader:
+   `#ifndef SPIRV_CROSS_CONSTANT_ID_n / #define … / #endif / const T name = MACRO;`
+   with members of a generated `layout(std140, binding = 15) uniform GodotSpecConstants { … };`
+   (`15` is the reserved slot, `std140`, members in `constant_id` order). The driver then writes those
+   values with `dkCmdBufPushConstants()` when a pipeline is bound — RD keeps passing
+   `PipelineSpecializationConstant`s to `*_pipeline_create()`, the driver stores them in the pipeline
+   object and never needs a new pipeline per combination.
+   Cost: those branches stop constant-folding (a real but bounded GPU cost on Maxwell).
+   Fallback: if a spec constant sits in a non-substitutable position (array size, `switch` label,
+   `local_size_*_id`), the baker logs it and emits N baked variants declared by a
+   `switch/shader_variants` setting; if that is empty, export fails loudly rather than silently
+   rendering wrong.
+
+Additional required transforms for `uam` compatibility (documented in the uam README; verified against
+Mesa 19 semantics):
+- `#version 460` first line, `DEKO3D` is predefined (100), no `precision` statements.
+- no loose uniforms (everything in a block) — SPIRV-Cross already does this.
+- `gl_FragCoord` follows the `DkDeviceFlags` (we create the device with
+  `DepthZeroToOne | OriginUpperLeft`); no `layout(origin_upper_left)`, no `pixel_center_integer`.
+- integer `/` and `%` with non-constant divisors become float ops (warn at bake if found).
+- 32 samplers/stage: Godot RD shaders stay well below this; assert at bake.
+
+Bake-time tooling: `uam` is found via export option `switch/uam_path`
+(default `%DEVKITPRO%/tools/bin/uam`, then `PATH`); missing ⇒ export error with instructions.
+`uam` is invoked as a subprocess, one per stage per shader, in parallel across `WorkerThreadPool` (the
+baker already runs on worker threads).
+
+### E. deko3d ↔ Godot RD mapping (the driver's core table)
+
+| Godot RD | deko3d | Notes |
+|---|---|---|
+| `buffer_create` / `buffer_map` | `DkMemBlock` slice; CPU addr directly (UMA) | no `vkMapMemory` equivalent needed |
+| `texture_create` | `DkImageLayout` + `dkImageInitialize` | format table: `DataFormat` → `DkImageFormat` (nearly 1:1, incl. sRGB/BC/ASTC/ETC2/Z24S8) |
+| `sampler_create` | `DkSampler` + `dkSamplerDescriptorInitialize` | anisotropy/LOD bias/max-lod/border supported |
+| `vertex_format_create` | `DkVtxAttribState[]` / `DkVtxBufferState[]` | 32 attribs, 16 buffers |
+| `render_pass_create` / `framebuffer_create` | *emulated*: store attachments + load/store ops; bind with `dkCmdBufBindRenderTargets` | subpasses become barrier-separated passes (correct, loses tile-memory benefit) |
+| `render_pipeline_create` / `compute_pipeline_create` | plain state structs (`DkRasterizerState`, `DkBlendState`, `DkDepthStencilState`, `DkColorWriteState`, `DkMultisampleState`, `DkViewport`, `DkScissor`) applied at draw time | deko3d has no pipeline objects; the driver keeps pipelines as immutable state bundles |
+| `uniform_set_create` | descriptor sets in a GPU-visible arena + flat UBO/SSBO slots | `dkMakeTextureHandle(imageId, samplerId)` for combined samplers |
+| push constants | `dkCmdBufPushConstants()` into a per-frame uniform arena | per draw |
+| `command_pipeline_barrier` / layout transitions | `dkCmdBufBarrier(DkBarrier_Fragments/DkBarrier_Full, DkInvalidateFlags_*)`; transitions are no-ops | report `API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS = false`, `API_TRAIT_HONORS_PIPELINE_BARRIERS = false` |
+| `fence_*` / `semaphore_*` | `DkFence` for both (`dkFenceWait`, `dkCmdBufSignalFence`, `dkQueueSignalFence`) | one queue; no queue families (`command_queue_family_get` returns 1) |
+| `command_buffer_*` | `DkCmdBuf` + backing memory slab; `command_buffer_begin_secondary` → `dkCmdBufCallList` | state **persists in the queue between command lists** — every pass must (re)bind everything it depends on |
+| `swap_chain_*` | `DkSwapchain` on `nwindowGetDefault()`; `dkQueueAcquireImage` / `dkQueuePresentImage` | `nwindowSetDimensions` is refused while buffers are registered ⇒ destroy the old swapchain first when resizing |
+| `has_feature()` | `SUPPORTS_BUFFER_DEVICE_ADDRESS=false`, `SUPPORTS_MULTIVIEW=false`, `SUPPORTS_FRAGMENT_SHADER_WITH_ONLY_SIDE_EFFECTS=false`, `SUPPORTS_IMAGE_ATOMIC_32_BIT=true`, `SUPPORTS_POINT_SIZE=false`, `SUPPORTS_GPU_MAPPABLE_BUFFER=true`, rest false | audit `limit_get()` too |
+
+### F. Every edit to shared (non-`platform/`, non-`drivers/deko3d`) code
+
+This is the list as it stands after P0 (§11). Everything here is a "this platform does not have that
+facility" guard; nothing changes behaviour on other platforms.
+
+| File | Change |
+|---|---|
+| `SConstruct` | `deko3d` build option + `DEKO3D_ENABLED` + reset it when `rendering_device` is off (P2). |
+| `drivers/SCsub` | `deko3d` driver block (P2). |
+| `editor/shader/shader_baker/SCsub`, `editor/editor_node.cpp` | deko3d shader baker platform plugin (P5). |
+| `main/main.cpp` | `DEKO3D_ENABLED` in the `forward_plus`/`mobile` driver list (P2). |
+| `servers/display/display_server.cpp` | `DEKO3D_ENABLED` in `can_create_rendering_device()` (P2). |
+| `modules/raycast/config.py` | `can_build()` false for switch: Embree's SSE2NEON layer does not build. |
+| `modules/upnp/config.py` | `can_build()` false for switch: miniupnpc needs `if_indextoname()`. |
+| `modules/websocket/SCsub` | also define `HAVE_ARPA_INET_H` on non-Windows: newlib declares `htonl()` there, not in `<netinet/in.h>` (harmless on glibc). |
+| `drivers/unix/os_unix.cpp` | `SWITCH_ENABLED` guards: `<dlfcn.h>`, `_load_iconv()`, `execute*`/`create_process`/`kill`/`_wait_for_pid_completion`/`_check_pid_is_running`, `open/close_dynamic_library` + symbol lookup, `sigaction()` in `initialize_debugging()`, `getrlimit()` in `get_memory_info()`, `FileAccessUnixPipe` registration. |
+| `drivers/unix/file_access_unix.cpp` | `SWITCH_ENABLED` added to the "no extended attributes" platform list and the `<sys/xattr.h>` include. |
+| `drivers/unix/file_access_unix_pipe.{h,cpp}` | whole file disabled for switch (`mkfifo`/`pipe` do not exist). |
+| `drivers/unix/syslog_logger.cpp` | whole file disabled for switch (no `<syslog.h>`). |
+| `drivers/unix/ip_unix.cpp` | `getifaddrs()` guarded out; `get_local_interfaces()` reports nothing. |
+| `drivers/unix/net_socket_unix.cpp` | `<arpa/inet.h>` for `htons()/ntohs()`, and a local `struct ipv6_mreq` (newlib has none). |
+| `thirdparty/mbedtls/godot/godot_mbedtls_platform.cpp` | `mbedtls_ms_time()` implementation behind `MBEDTLS_PLATFORM_MS_TIME_ALT` (newlib has no `_POSIX_VERSION`). |
+| `thirdparty/manifold/src/svd.h` | `#undef _S` (newlib `<ctype.h>` character-class macro vs. a local variable). |
+
+Platform-local workarounds that do *not* touch shared code: `platform/switch/platform_config.h`
+(`PTHREAD_NO_RENAME`), `platform/switch/sys/un.h` shim, `posix_memalign()` in `switch_glue.c`,
+`JPH_PLATFORM_BSD` / `MBEDTLS_*` defines and `builtin_pcre2_with_jit=no` in `detect.py`.
+
+Anything else is a red flag during review: fix it in the platform instead.
+
+---
+
+## 4. Target file layout
+
+```
+platform/switch/
+  detect.py                     can_build() (checks $DEVKITPRO), get_opts(), get_flags(), configure()
+  README.md                     build + legal notes
+  SCsub                         sources, include paths, link (switch.specs, -lnx -ldeko3d), elf2nro post-action
+  platform_switch_builders.py   elf2nro / nacptool / build_romfs wrappers
+  os_switch.{h,cpp}             OS_Switch : OS_Unix  (init applet/socket/hid, cores, ticks, temp/data dirs)
+  display_server_switch.{h,cpp} single-window DisplayServer; applet loop; dock/undock; vsync pacing
+  godot_switch.cpp              main(), crash handler hooks, applet boot (full-memory check)
+  input_switch.{h,cpp}          hid: pad (both joy-cons merged), touch, motion, swkbd
+  audio_driver_switch.{h,cpp}   audren: 48 kHz stereo, ring buffer + mix thread
+  api/api.{h,cpp}               platform-exclusive API (SwitchPad/touch) for GDScript  [optional, P8]
+  doc_classes/EditorExportPlatformSwitch.xml
+  export/export_plugin.{h,cpp}  EditorExportPlatformSwitch (NRO + PCK, fused romfs, icon/nacp, presets)
+  export/export.cpp             register_exporters()
+drivers/deko3d/
+  SCsub                         driver sources (+ editor-only thirdparty: spirv-cross)
+  rendering_context_driver_deko3d.{h,cpp}   DkDevice + NWindow → surfaces, driver_create()
+  rendering_device_driver_deko3d.{h,cpp}    the 152 virtuals
+  rendering_shader_container_deko3d.{h,cpp} container format; set_code_from_spirv() → DKSH via SPIRV-Cross + uam
+  mem_allocator_deko3d.{h,cpp}              arena/suballocator (§3.C)
+  pipeline_deko3d.{h,cpp}                   state bundles, uniform-set → binding maps, push-constant UBO
+  formats_deko3d.h                          DataFormat ↔ DkImageFormat, VertexFormat ↔ DkVtxAttribState
+  godot_deko3d.h                            thin C++ helpers over deko3d C API
+editor/shader/shader_baker/
+  shader_baker_export_plugin_platform_deko3d.{h,cpp}   (new, ~120 lines, mirrors the d3d12/metal ones)
+```
+
+---
+
+## 5. Phases
+
+Each phase ends with a **gate** that is a demonstration, not a code review. Do not start the next phase
+if the gate fails; the plan's order is deliberate (cheapest unknowns first).
+
+### P0 — Build scaffold, boots and logs (≈1 week)
+
+1. `platform/switch/detect.py`: `can_build()` = `$DEVKITPRO` present and `libnx/include/switch.h` exists;
+   default `DEVKITPRO` to `C:\Development\devkitPro` on Windows. `configure(env)` sets
+   `CC/CXX/LINK/AR = aarch64-none-elf-*`, `env["arch"]="arm64"`, and the flags
+   `-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -D__SWITCH__`,
+   `CPPDEFINES += ["SWITCH_ENABLED","UNIX_ENABLED"]`, `CPPPATH += [$DEVKITPRO/libnx/include]`,
+   `LINKFLAGS += [-specs=$DEVKITPRO/libnx/switch.specs]`, `LIBPATH += [libnx/lib]`, `LIBS += [nx]`,
+   `env["PROGSUFFIX"] = ""`, `env["SHLIBSUFFIX"] = ".a"`.
+2. `platform/switch/SCsub`: build all platform sources with `env.add_program("#bin/godot", …)`; add a
+   post-action that runs `elf2nro` with the icon/`nacp` produced by `nacptool`
+   (`platform_switch_builders.py`), so `bin/godot.switch.template_debug.arm64.nro` appears.
+3. `os_switch`: `OS_Unix` subclass; `initialize_core()` calls `appletGetAppletType` (refuse applet mode:
+   "run in full-memory mode"), `socketInitialize`, `nifmInitialize`, `fsInitialize` is implicit
+   (`sdmc:` is a libnx devoptab), `set_cwd("sdmc:/")`; `get_data_path()` → `sdmc:/switch/godot/…`;
+   `get_ticks_usec()` on `armGetSystemTick`; `get_processor_count()` = 3;
+   `delay_usec` → `svcSleepThread`.
+4. `godot_switch.cpp`: `main()` (as `platform/linuxbsd/godot_linuxbsd.cpp` does), stdout redirected to a
+   socket for `nxlink -s`.
+
+**Gate:** `scons platform=switch target=template_debug` produces a `.nro`; `nxlink -s` shows Godot's boot
+log and it exits cleanly at the "no display server" path — with `--rendering-driver dummy`, `--headless`
+runs `Main::iteration()` for N frames.
+
+### P1 — OS layer (files, dirs, threads, time, net) (≈2 weeks)
+
+`UNIX_ENABLED` gives us `FileAccessUnix`/`DirAccessUnix`/`ThreadPosix`/`IPUnix`/`NetSocketUnix`.
+What must be verified/patched, in order:
+
+1. **`sdmc:` I/O** — open/read/write/`ftruncate`/`fsync`/`readdir` on the libnx `fsdev` devoptab. Spike:
+   mount, create 200 files, list, delete, and `DirAccess::get_files()` (if `getdents` is missing on the
+   firmware, `DirAccessUnix` needs a fallback via `fsdev` enumeration — this is the #1 gotcha, found the
+   hard way by other Switch ports).
+2. `OS_Unix` overrides: `get_user_data_dir` (sdmc), `get_executable_path` (`argv[0]` or
+   `romfs:/godot.nro`), `get_temp_path`, `execute`/`create_process`/`kill` (return `ERR_UNAVAILABLE`),
+   `open_dynamic_library` (disable GDExtension), `get_environment`/`set_environment` (a fake env table),
+   `get_locale` (via `setInitialize`/`setsysGetLanguage`), `get_datetime` (via `time()`; RTC from libnx),
+   `alert` (`appletCreateLibraryApplet`/fatal), `set_thread_name`, `get_memory_info`, `get_unix_time`.
+3. **Thread affinity**: `ThreadPosix` works via newlib pthreads; `OS_Switch` pins the main thread to core 0
+   (`svcSetThreadCoreMask`) and exposes the other two for the worker pool (`get_default_thread_pool_size()`).
+4. `#ifdef SWITCH_ENABLED` guards in `drivers/unix/os_unix.cpp` where Horizon lacks the syscall (fork/exec,
+   `dlfcn`, `syslog`).
+5. Modules: verify `modules/*` build without portlibs (builtin libs only); disable what cannot (e.g.
+   `upnp`, `webp`/`vorbis` can stay builtin, `speech`, `regex` fine). Add a `platform/switch/` module skip
+   list if needed.
+
+**Gate:** a test scene that writes/reads files, lists dirs, spawns WorkerThreadPool tasks, and reads
+`Time.get_unix_time_from_system()` — all correct, and `OS.get_user_data_dir()` persists across boots.
+
+### P1.5 — Shader feasibility spike (PC only, ≈1 week) ← **do this before the driver**
+
+No Switch code. Take 8–12 representative RD shaders (`canvas.glsl`, `scene_forward_mobile.glsl`,
+`sky.glsl`, `ssao.glsl` (compute), `tonemap_mobile.glsl`, `blur_raster.glsl`, `canvas_sdf.glsl`
+(compute, image stores), `scene_forward_clustered.glsl`), compile them to SPIR-V with the editor's
+glslang path (`--generate-spirv-debug-info` or a tiny `--dump-spirv` tool), then run the §3.D chain on
+the PC and compile each result with `uam.exe`. Also verify the produced DKSH loads on hardware (a 30-line
+`DkShader` init), and measure `uam` time per shader.
+
+**Gate:** ≥90 % of the corpus compiles with `uam`; every failure has a named, bounded cause (a specific
+GLSL construct we can rewrite in the container, or a `#ifdef` we can add to a core shader). If instead the
+failures are diffuse, stop and re-plan: the fallback is the proven `switch-mesa`/NVK route
+(existing third-party port) and this plan is archived.
+
+### P2 — deko3d context, swapchain, device, clear (≈2 weeks)
+
+1. `RenderingContextDriverDeko3D`: `DkDevice` (`DepthZeroToOne | OriginUpperLeft`), one `DkQueue`
+   (graphics+compute, high priority), `surface_create(NWindow*)`, `surface_set_size` (destroy + recreate
+   the swapchain), vsync mode (from `appletGetOperationMode`), `driver_create()`.
+2. `RenderingDeviceDriverDeko3D` skeleton implementing the *plumbing* virtuals only: device init,
+   `command_queue_*`, `fence_*`, `semaphore_*`, `command_pool_*`, `command_buffer_*` (with a command
+   memory ring + `cbAddMem` growth so a big frame never aborts), `swap_chain_*`, `limit_get`,
+   `has_feature`, `api_trait_get`, `get_capabilities` (`DEVICE_UNKNOWN`, "deko3d/Maxwell").
+3. `DisplayServerSwitch` minimal: create surface from `nwindowGetDefault()`, `process_events()` driving
+   `appletMainLoop()`, `screen_get_size()` from `appletGetOperationMode` (1280×720 handheld / 1920×1080
+   docked), `window_get_*` stubs, `swap_buffers()` presenting via the RD draw path.
+4. `--rendering-method mobile` boots `RendererSceneRenderRD` until it needs a real pipeline; a hard-coded
+   clear of the backbuffer proves presentation.
+
+**Gate:** On hardware: an NRO that presents a coloured clear at display rate, dock/undock switches
+resolution without a crash, `dkQueueIsInErrorState` never trips, and the frame loop survives 10 minutes.
+
+### P3 — Export plugin (≈2 weeks, parallel with P2)
+
+`EditorExportPlatformSwitch`: template export (`ExportTemplate` files by arch/target), `.nro` from the
+template + `.pck` appended via Godot's standard PCK marker, *or* fused into `romfs:` with `build_romfs`
+(export option `switch/packaging` = `separate` | `fused`); icon (`.jpg`) + `nacp` metadata from preset
+options (title/author/version); `shader_baker` feature always pushed (mandatory — no runtime compiler),
+`rendering/rendering_device/driver=deko3d` enforced in the preset's project settings; `switch/uam_path`
+option; validation errors instead of silent misconfiguration.
+
+**Gate:** from a clean PC editor, "Export → Switch" yields a `.nro` (and `.pck`), which runs on hardware
+and finds its data.
+
+### P4 — RD resources and the draw path (≈7 weeks)
+
+Ordered so each step is visually verifiable, and split into independently mergeable commits:
+
+1. **Buffers** (`MemoryManager` arenas, UMA mapping, dynamic ring).
+2. **Textures** (`DkImageLayout`, format table, views/slices/mips/arrays/cubes/3D, `texture_get_data` via a
+   copy to a CPU-readable arena, `texture_update` via `dkCmdBufCopyBufferToImage`), samplers.
+3. **Render passes / framebuffers** (emulation + load/store ops via `dkCmdBufClearColor`/
+   `dkCmdBufClearDepthStencil`/`dkCmdBufDiscardColor`), **barriers**, `swap_chain_get_render_pass`.
+4. **Uniform sets** (descriptor arena, `DkResHandle` combined handles, flat UBO/SSBO slot mapping from the
+   shader container's map), **push constants**.
+5. **Pipelines + draws** (`dkCmdBufBind*State`, `dkCmdBufSetViewports/Scissors`, `dkCmdBufDrawIndexed`),
+   indirect draws, index formats, primitive restart, depth bias, blend/color-write, multisample resolve
+   (`dkCmdBufResolveImage`), `texture_copy`/`texture_resolve`/`texture_blit`, `fill_buffer`/`clear_buffer`.
+6. **Compute** (`dkCmdBufDispatchCompute`, SSBO/image bindings, atomics 32-bit).
+7. **Secondary command buffers**, fences→semaphores mapping, per-draw state caching to keep command memory
+   small (deko3d state persists in the queue: **always rebind what a pass depends on** — this is a top
+   source of "works in one scene, black in another" bugs).
+
+**Gate:** the engine's own `tests/` scenes (`--rendering-method mobile`) draw a textured, lit, shadowed 3D
+scene from a `.nro`; `--rendering-driver deko3d --single-window` under the PC build is **not** possible,
+so all verification is on hardware or in Ryujinx (which runs deko3d NROs and is enough for picture checks).
+
+### P5 — Shader pipeline in the build (≈3 weeks)
+
+1. `RenderingShaderContainerDeko3D` (+`RenderingShaderContainerFormatDeko3D`): header/footer, reflection
+   (bindings map, push-constant size, spec-constant table), per-stage DKSH blobs; `set_code_from_spirv()`
+   runs §3.D (SPIRV-Cross → rewrite → `uam`), `_from_bytes_*`/`_to_bytes_*` per stage.
+2. `ShaderBakerExportPluginPlatformDeko3D::matches_driver("deko3d")` + container format creation.
+3. `drivers/deko3d/SCsub` adds SPIRV-Cross for the **editor** build only (dedupe with the Metal copy on
+   Apple hosts — put the SPIRV-Cross object list in one place and reuse).
+4. `shader_create_from_container()`: copy DKSH into code memory, `dkShaderInitialize`, keep the binding map
+   and spec-constant table on the ShaderID.
+5. Golden test: bake the whole RD shader set for `mobile` in CI-less mode on the PC; assert every shader
+   compiles and the reflection maps round-trip.
+
+**Gate:** a project exported from the PC runs with zero shader compilation on device and no visual
+difference vs. a reference Vulkan render of the same scene (compare screenshots of the default 3D scene).
+
+### P6 — 2D/canvas, then Mobile, then Forward+ (≈6 weeks)
+
+1. **2D first** (canvas RD path: `canvas.glsl`, batched vertices, fonts, sRGB, MSAA in 2D): smallest
+   surface, exercises textures/samplers/blend/render-pass emulation.
+2. **Mobile 3D**: shadows, sky, tonemap/blur, DOF raster, MSAA + resolve, `render_scene_buffers_rd`
+   layout, HDR toggle. Expect this phase to find the *real* driver bugs (barriers, load ops, viewport
+   flips, `gl_FragCoord` conventions vs. Godot's reverse-Z + Y-flip assumptions — deko3d's origin/clip
+   flags must match what the RD shaders assume for Vulkan; verify with a known-orientation test scene and
+   fix the device flags, not the shaders).
+3. **Forward+**: clustered compute shaders, SSAO/SSIL/SSR, volumetric fog, SDFGI/VoxelGI (heavy compute —
+   decide per feature whether to keep it enabled on Switch; report `has_feature()` false where it hurts).
+4. **Feature gating**: `RendererRD` asks `has_feature()`; `SUPPORTS_MULTIVIEW=false` also needs a check in
+   `renderer_scene_render_rd` paths (XROrigin3D/OpenXR must be off; `modules/openxr` disabled for switch).
+
+**Gate:** a real project (2D + 3D scenes, UI, audio) plays at 720p handheld, ≥30 fps, with no GPU faults,
+and docked at 1080p works.
+
+### P7 — Audio, input polish, lifecycle (≈3 weeks, parallel)
+
+`audren` driver (48 kHz stereo, ring buffer, mix on its own thread; `AudioDriverDummy` until then),
+HID input (merge both Joy-Con, Pro Controller, touch as `InputEventScreenTouch/Drag`, `swkbd` for
+`LineEdit`), dock/undock and `appletHook` messages (suspend/resume ⇒ stop presenting, drop the swapchain
+buffers), 3-core affinity for the worker pool + audio + main thread, and `nxlink`-friendly logging
+(a socket log sink, non-blocking, per-connection thread — a blocking log sink *will* freeze the game).
+
+**Gate:** suspend/resume in game, 3 minutes of audio without underruns, controller hot-plug (Joy-Con
+detach) doesn't crash, and `nxlink` stays connected for a 30-minute session.
+
+### P8 — Performance and robustness (≈4 weeks)
+
+- Memory: suballocator tuning, `DkImageFlags_HwCompression` on render targets (beware: reading back a
+  compressed target with `dkCmdBufCopyImageToBuffer` has crashed on real hardware per other ports — use an
+  uncompressed staging blit for screenshots), tiled-cache hints, `dkCmdBufDiscard*` for `DONT_CARE`.
+- CPU: per-draw state diffing (deko3d state is cheap but not free), command memory sizing from measured
+  per-frame peaks with a rollover path (never let `cbAddMem` abort the process — deko3d *aborts* on
+  unrecoverable errors, including memory block exhaustion).
+- Robustness: wrap every deko3d call site that can fail in a validator returning `ERR_*` from RD
+  entry points; use `libdeko3dd.a` (debug) builds behind `switch/deko3d_debug=yes` to get validation
+  messages through the log sink.
+- Perf budget: GPU frame time and CPU frame time logged next to fps; `svcGetThreadCoreMask` verified.
+- Optional later: on-device `uam` for true spec-constant folding, or per-project variant baking.
+
+**Gate:** a shipping-size project holds its target frame time on hardware with the profiler showing no
+single dominating driver function; `deko3d_debug` build is clean of validation warnings.
+
+---
+
+## 6. Risk register
+
+| # | Risk | Likelihood | Mitigation / decision point |
+|---|---|---|---|
+| R1 | `uam` cannot compile Godot's GLSL (TGSI path limits, unsupported constructs) | medium | **P1.5 gate** before any driver work; failures are localised rewrites; fallback = `switch-mesa`+NVK port. |
+| R2 | Spec constants cannot be uniformised (non-constant-foldable positions) | low (all 32 sites are bool/uint branches today) | detect at bake, bake variants, fail loudly; re-check whenever core shaders change. |
+| R3 | deko3d memblock/handle exhaustion at scale (many buffers/textures) | high if naive | §3.C arena suballocator from day one; P8 measurement; never one memblock per resource. |
+| R4 | Emulated render passes + persistent queue state produce "works in menu, black in game" bugs | high | per-pass full state rebinding; `libdeko3dd` validation builds; picture tests per phase. |
+| R5 | `getdents`/`readdir` gaps on `sdmc:` | medium | P1 spike with a fallback enumerator over `fsdev`. |
+| R6 | Dock/undock resize while swapchain buffers are registered | medium | destroy-and-recreate swapchain; handle in `surface_set_size`; test in P2 gate. |
+| R7 | Maxwell renders clipped to the *smallest* bound target (silent clipping, not an error) | medium | assert target sizes agree in `framebuffer_create`; log + emulate as other ports do. |
+| R8 | Upstream divergence: shared-file edits rot on rebase | medium | §3.F closed list; prefer build-option gating; CI job that rebases and builds `platform=switch`. |
+| R9 | No CI can run the hardware | certain | `devkitpro/devkita64` container job for compile-only + shader bake; hardware testing is manual (documented rig: `nxlink`, socket logs). |
+| R10 | Legal/policy: Switch homebrew is reverse-engineered territory | certain | out-of-tree fork, no templates distributed by Godot, README states the constraint. |
+
+---
+
+## 7. Verification strategy
+
+- **Compile-only CI**: `devkitpro/devkita64` container, `scons platform=switch target=template_release`,
+  plus the P5 golden shader bake (host `uam` is in the container as `uam`).
+- **Hardware rig**: `nxlink -a -p godot/game.nro` to launch, `nxlink -s` for a log socket (non-blocking,
+  threaded sink), `ftpsrv` for pulling `sdmc:/` caches, screenshots via an uncompressed staging readback.
+- **Emulator**: Ryujinx runs deko3d NROs and is good for picture checks and RenderDoc; never for timing.
+- **Per-phase picture tests**: keep a small project with (a) a known-orientation textured quad, (b) a
+  depth-testing cube, (c) an MSAA + resolve target, (d) a compute-writes-to-image pass, (e) a
+  spec-constant-driven variant toggle. Each phase's gate runs these.
+- **Regression**: once M5 exists, add a "render N frames, hash framebuffer" harness on hardware, recorded
+  manually per change (the cheap version of what commercial console teams do).
+
+---
+
+## 8. Effort and sequencing
+
+| Phase | Weeks | Can run in parallel with |
+|---|---|---|
+| P0 scaffold | 1 | — |
+| P1 OS layer | 2 | P1.5 |
+| P1.5 shader spike | 1 | P1 |
+| P2 context/swapchain/clear | 2 | P3 |
+| P3 export plugin | 2 | P2 |
+| P4 RD resources + draws | 7 | P7 (audio/input) |
+| P5 shader pipeline | 3 | P4 |
+| P6 2D → Mobile → Forward+ | 6 | P7 |
+| P7 audio/input/lifecycle | 3 | P4/P6 |
+| P8 perf/robustness | 4 | — |
+| **Total** | **~26–36 (serialised ~22)** | |
+
+MVP = P0–P5 + P6.1 (2D) + P6.2 (Mobile) + P7 → **~16–20 weeks**.
+
+---
+
+## 9. Immediate next actions (first commits)
+
+1. ~~`platform/switch` scaffold (P0).~~ **Done — see §11.**
+2. P1 spike on `sdmc:` I/O + `DirAccess` (blocking question for everything else).
+3. P1.5 shader spike script committed under `platform/switch/tools/check_shaders.py`
+   (dump SPIR-V → SPIRV-Cross → rewrite → `uam` → report), run over ~12 core shaders. **This decides the
+   project.**
+4. Only then: `drivers/deko3d` skeleton + `RenderingContextDriverDeko3D` + clear frame.
+
+Suggested first commands in this checkout:
+
+```bash
+export DEVKITPRO=/c/Development/devkitPro
+scons platform=switch target=template_debug -j8          # after step 1
+/c/Development/devkitPro/tools/bin/uam.exe -s frag -o /tmp/x.dksh /tmp/x.glsl   # sanity, verified working
+```
+
+---
+
+## 10. Reference map
+
+Godot side: `servers/rendering/rendering_device_driver.h` (152 virtuals, `get_shader_container_format()`),
+`servers/rendering/rendering_context_driver.h`, `servers/rendering/rendering_shader_container.h`
+(`set_code_from_spirv`, reflection structs), `drivers/d3d12/rendering_shader_container_d3d12.cpp` (the
+model for "container that owns compiled code"), `drivers/metal/SCsub` (how SPIRV-Cross is vendored),
+`editor/export/shader_baker/shader_baker_export_plugin.cpp`,
+`editor/shader/shader_baker/shader_baker_export_plugin_platform_{d3d12,metal,vulkan}.cpp`,
+`drivers/unix/os_unix.cpp` / `platform/android/os_android.*` (the OS subclassing pattern),
+`servers/display/display_server_headless.*` (minimal DisplayServer).
+
+deko3d side (all in `$DEVKITPRO/libnx/include/deko3d.h` + `deko3d.hpp`):
+`DkDeviceMaker` (clip-space/origin flags), `DkMemBlockMaker` (`Code`/`Image`/`CpuUncached` flags,
+0x1000 alignment), `DkCmdBuf` + `dkCmdBufCallList`/`FinishList`, `dkCmdBufPushConstants`,
+`dkCmdBufBindUniformBuffers`/`StorageBuffers`/`Textures`/`Images`,
+`dkCmdBufBindImageDescriptorSet`/`SamplerDescriptorSet` + `dkMakeTextureHandle`,
+`dkCmdBufBindRenderTargets` + `dkCmdBufClear*`/`Discard*`, `dkCmdBufBarrier`,
+`DkQueue`/`dkQueueAcquireImage`/`dkQueuePresentImage`, `DkFence`, `DkSwapchain`,
+`dkImageLayoutInitialize`/`dkImageInitialize`/`dkImageViewInitialize`, `dkSamplerDefaults`,
+`DkShader`/`DkShaderMaker` + DKSH layout (`DKSH` magic, control/code sections,
+`DK_SHADER_CODE_ALIGNMENT`, `DK_SHADER_CODE_UNUSABLE_SIZE`).
+Docs worth reading once, in full: `deko3d`'s `Primer.md` and `uam`'s `README.md` (dialect differences).
+
+---
+
+## 11. P0 log (done)
+
+Built and verified on Windows 10/11 with devkitPro at `C:\Development\devkitPro`:
+
+```
+scons platform=switch target=template_debug   -j8   # -> bin/godot.switch.template_debug.arm64.nro   (52 MB)
+scons platform=switch target=template_release -j8   # -> bin/godot.switch.template_release.arm64.nro (56 MB)
+```
+
+Both links are clean (no text relocations, `ELF64 / AArch64 / DYN (PIE)`, `elf2nro` produces a valid
+`NRO0` module with the generated `.nacp`). `scons platform=list` reports `switch`.
+
+Delivered in this phase:
+
+```
+platform/switch/detect.py                  devkitPro discovery, cross toolchain, flags, link, PIC lib paths
+platform/switch/SCsub                      sources + ELF→NRO post-action
+platform/switch/platform_switch_builders.py   nacptool + elf2nro wrapper
+platform/switch/godot_switch.cpp           main(), sockets early, nxlink stdout redirect, profiler hooks
+platform/switch/os_switch.{h,cpp}          OS_Switch : OS_Unix (services, ticks, entropy, data dirs, run loop)
+platform/switch/switch_glue.{h,c}          the only translation unit that sees <switch.h>
+platform/switch/platform_config.h          alloca, PTHREAD_NO_RENAME
+platform/switch/sys/un.h                   <sys/un.h> shim (Horizon OS has no Unix domain sockets)
+platform/switch/README.md                  build/run instructions + platform notes
+```
+
+Decisions made while implementing, worth keeping:
+
+- **`OS_Switch` derives from `OS_Unix`** and the build defines `UNIX_ENABLED`, so file/dir/thread/
+  socket drivers are the shared Unix ones. All Horizon-specific code is additive.
+- **The libnx/engine header collision is real** (`Mutex`, `Thread`, `Event`, `Handle`): one C file
+  (`switch_glue.c`) includes `<switch.h>` and exposes a plain C interface; no engine header is ever
+  combined with libnx's.
+- **The main loop lives in `OS_Switch::run()`** (not `OS::run()`, which no longer exists in 4.8) and
+  pumps `appletMainLoop()` so HOME/sleep requests shut the engine down cleanly.
+- Time comes from `armGetSystemTick()`/`armGetSystemTickFreq()` with overflow-safe integer math;
+  `OS_Unix`'s `clock_gettime()` would also work, but the SVC tick is cheap and exact.
+
+**First hardware run (hbmenu)**: the NRO appears in hbmenu and launches, shows a black screen and exits
+after ~2 s. That is the expected path with no `.pck` and no rendering driver yet — and it produced *no*
+logs, because only `stdout` was written and hbmenu does not redirect it. Fixed in the follow-up below.
+
+**Second hardware run** (`godot.log`, Horizon 23.5.0): the log confirms the gate and two facts that
+matter:
+
+```
+Switch: booting Godot Godot Engine v4.8.beta.custom_build (c51ff06e88...), argc=1.
+Switch: 23.5.0 on ARM Cortex-A57, 3 core(s), applet type 0.
+Switch: executable 'sdmc:/switch/godot'.
+ERROR: Error: Couldn't load project data at path "sdmc:/switch". Is the .pck file missing?
+   at: setup (main/main.cpp:2115)
+```
+
+- **applet type 0** ⇒ full-memory (title override) mode, 3 cores, `hosversion` reports correctly.
+- The failure is the predicted missing-`.pck` path, which also proves `FileAccess` works (the `.pck`
+  probe and `project.godot` probe ran without crashing) and that `print_ready`/logger routing works.
+- **Bug found**: `argv[0]` from hbmenu is the *folder* (`sdmc:/switch/godot`), not the NRO path. Godot
+  derives the resource-pack location from `get_executable_path()`, so it looked for
+  `sdmc:/switch/godot.pck` (one level up, and with the wrong basename). Fixed by resolving the real
+  `.nro` inside that folder (`switch_glue_find_nro_in()`), see below.
+
+**P0 follow-up 2 (done): paths, arguments, overrides**
+
+- `get_executable_path()` resolves `argv[0]` to the actual `.nro` by scanning the directory
+  (`switch_glue_is_directory()` / `switch_glue_find_nro_in()`), falling back to `<dir>/godot.nro`.
+  With that, `<nro dir>/<nro basename>.pck` and `<nro path>.pck` are both discovered.
+- `sdmc:/switch/godot/args.txt`: whitespace-separated arguments appended to the loader's own, because
+  hbmenu passes none (`nxlink --args` also works).
+- Debug templates build with `disable_path_overrides=no`, so `--path <dir>` and `--main-pack <pck>` can
+  be used for bring-up before the export plugin exists. Release templates keep them disabled.
+
+**P0 follow-up (done): always-on logging + a hardware smoke test**
+
+- `platform/switch/logger_switch.{h,cpp}`: `SwitchFileLogger`, a `Logger` that appends to
+  `sdmc:/switch/godot/logs/godot.log` through stdio (`FileAccess` is not registered yet when it is
+  created), flushes every line, keeps the previous run as `godot.prev.log`, and creates its own
+  directories. Installed from the `OS_Switch` constructor, so it captures everything from the first
+  line on, whatever the launch method.
+- Early diagnostics through `OS::print()` (not `print_line()`, which falls back to stderr before
+  `CoreGlobals::print_ready`): version/HOS/applet type/cores/executable/data dir/log path, the boot
+  banner and every command-line argument, and the engine exit code.
+- `OS_Switch::run_smoke_test()` + `--switch-smoke-test` (or the empty marker file
+  `sdmc:/switch/godot/smoke_test`, because hbmenu passes no arguments): clock, entropy, directories,
+  file roundtrip, directory listing, thread spawn/join, with `SMOKE TEST: PASS/FAIL` and exit code.
+  It needs no `.pck`, so it is the real P0/P1 gate before the export plugin exists.
+
+**Third hardware run** (`boot.txt` + `godot.log`, build `Nov 24 2026 13:39:58`, launch dir
+`sdmc:/switch/last-pod-home/`): **P0 gate closed.**
+
+- `boot.txt` (written before any engine initialisation) and the log both carry the build time, so
+  "which binary ran" is now answered on the device.
+- `argv[0]` was the full `.nro` path this time (earlier it was the folder) — both are handled.
+- `args.txt` is read from the launch folder: `argc=7 (loader passed 1)`, and the engine reports
+  `app dir 'sdmc:/switch/last-pod-home': 2 file(s)` with sizes.
+- **`readdir` works over `sdmc:`** — `DirAccess::get_files()` returned the folder contents with correct
+  sizes. P1 does not need a `fsdev`-based enumerator.
+- The log is written to `<app dir>/logs/`, `user://` maps to `<app dir>`, nothing is written outside
+  the launch folder.
+- The smoke test ran: `<app dir>/smoke_test/hello.txt` contains the roundtrip payload, i.e. write, read
+  back, directory create and listing all work on `sdmc:`.
+- Only failure: `Invalid project path specified` because `args.txt` pointed `--path` at
+  `sdmc:/switch/godot/last-pod-home` while the project lives elsewhere. Not a platform issue; the engine
+  now reports `--path '<x>': dir=<0|1>, project.godot=<0|1>` so a wrong path is self-explaining.
+
+Still to verify on hardware (needs a console or a `deko3d`-capable emulator) before P0 can be called
+closed:
+
+1. The smoke test passes (`SMOKE TEST: PASS`); `<app dir>/smoke_test/hello.txt` exists afterwards.
+2. `DirAccess` over `sdmc:` lists and writes (the first half of P1's gate — if `readdir` is missing
+   on the target firmware, `DirAccessUnix` needs a `fsdev`-based enumerator).
+3. `get_data_path()` (`sdmc:/switch/godot`) is created/persisted.
+
+Known-open items for the next phases (not blockers):
+
+- The console binary is ~52 MB (ICU, HarfBuzz, Jolt, mbedTLS all builtin). P3 should ship a build
+  profile that trims disabled features.
+- `-s` is used for template builds (upstream default when `debug_symbols` is off), so NRO crash
+  traces need `debug_symbols=yes dev_build=yes`.
+- `template_debug` and `template_release` currently differ only in flags; there is no export plugin
+  yet, so no `.pck` path is exercised.
+
+---
+
+## 12. P3 first cut (done)
+
+`platform/switch/export/` adds `EditorExportPlatformSwitch`. It is editor-side code, so the console
+template does not compile it; the host editor does (`editor/SCsub` picks up `platform/*/export/*.cpp`).
+
+- `--export-pack` works through the base implementation (`save_pack`), so a `.pck` can be produced
+  without any template.
+- `export_project` builds the `.nro`: it copies a prebuilt `.nro` template, or runs `nacptool` +
+  `elf2nro` on an ELF template so the game gets its own title, author, version, title ID and icon.
+- The pack is written next to the executable as `<nro basename>.pck`, which is the name the engine
+  resolves automatically (`project_settings.cpp` looks for `<exe dir>/<exe basename>.pck`).
+- `has_valid_project_configuration()` warns while `rendering/rendering_device/driver` is not `deko3d`,
+  and does not block pack export.
+
+Not done yet: `.pck` fused into the NRO via romfs, `shader_baker` feature registration (needs the
+deko3d driver), icons/doc XML for the editor, and `--export-patch`.
+
+---
+
+## 13. Real project run (P0/P1/P3 evidence)
+
+A `.pck` exported with `--export-pack` was placed next to the `.nro` and launched:
+
+- the pack was picked up (`<nro basename>.pck`), the engine banner printed, the main scene loaded and
+  a script printed (`Enemy: PATROL`);
+- black screen is expected: no DisplayServer and no rendering driver yet (P2);
+- the debug build printed `Can't emit non-existing signal "script_changed" / "property_list_changed"`
+  once per scripted resource. The same `.pck` runs clean on a host editor build, so it is specific to
+  this build. The check that prints it is `#ifdef DEBUG_ENABLED` only and behaviour is unaffected.
+  Likely a `GDType` inheritance/ordering issue (a supertype finalized before its own `ADD_SIGNAL`s);
+  the platform-specific difference under suspicion is link section handling (`--gc-sections`), so
+  `switch_gc_sections=no` exists as a bisect knob. Tracked for P8.
+- With no input driver there was no way to quit; `OS_Switch::run()` now polls libnx `hid` for the Plus
+  button and exits cleanly (`Switch: quit requested (Plus).`).
+
+---
+
+## 14. P1.5 - shader feasibility spike (in progress)
+
+Tooling added (host-side, no console needed):
+
+- `platform/switch/tools/spv2glsl.cpp`: SPIR-V (or SMOL-V, as Godot stores it) -> the GLSL dialect `uam`
+  accepts. Applies the two planned rewrites: descriptor bindings flattened into deko3d's per-stage
+  slots (push constants at 14, spec constants at 15, UBOs 0-13, SSBOs 0-15, textures 0-31, images 0-7),
+  and specialization constants turned into a `GodotSpecConstants` uniform block.
+- `platform/switch/tools/shader_spike.py`: unpacks the shader-baker containers, converts every stage,
+  runs `uam`, and reports pass/fail per shader family.
+
+How to obtain the inputs: export any project with `shader_baker/enabled=true` for the Vulkan driver
+(the editor needs a real GPU, not `--headless`). The containers land in
+`<project>/.godot/exported/<id>/shader_baker/<os>/vulkan/<ShaderRD>/<hash>/<hash>.vulkan.cache`.
+
+State after the second iteration (Mobile renderer corpus, 73 stages, all containers parsed):
+
+- the chain works end to end: containers -> payloads -> SMOL-V decode -> GLSL -> `uam` -> DKSH;
+- 26 shaders compile, so `uam` does accept the dialect including the spec-constant block;
+- one real, fixable `uam` rejection was found and fixed: the push-constant block is emitted as a UBO
+  but carries no binding decoration, which `uam` rejects with "block has no binding";
+- the extractor now parses `RenderingShaderContainer` properly (`ContainerHeader`, 64-byte
+  `ReflectionData`, per-set uniform counts, spec constants, stage list, then per-shader `ShaderHeader`
+  + code; the file is prefixed by `ShaderRD`'s own 16-byte header, hence the `GRSC` scan). 41
+  containers, 73 stages, none unparsed. **56 compile (76.7%)**;
+- failures, all three classes understood:
+  1. `EXPLICIT_FP16` (8 stages, only `SceneForwardMobileShaderRD`): the Vulkan-baked SPIR-V uses real
+     `float16_t`, and uam's mesa/nouveau frontend has no `GL_AMD_gpu_shader_half_float`. Godot only
+     defines `EXPLICIT_FP16` when the device reports half-float support
+     (`scene_shader_forward_mobile.cpp:601`), so a deko3d bake (which will not report it) never
+     produces these; with fp16 excluded the rate is 56/65 = 86%;
+  2. block layout (9 stages: bokeh DOF, particles copy, sort, tonemap mobile): Vulkan push constants are
+     `std430` (`vec3` then `float` at offset 12), which SPIRV-Cross cannot express as `std140`, and uam
+     rejects `std430` on a uniform block. Fix (P5): rewrite the block's member offsets to std140 in the
+     SPIR-V (`set_member_decoration(DecorationOffset)`) and have the driver marshal values with the
+     same layout - we own both ends;
+  3. nothing else.
+
+Verdict: the pipeline is viable. `uam` accepts the dialect (spec-constant block, flat bindings,
+combined samplers) for every shader that does not use fp16 or a std430-packed push-constant block.

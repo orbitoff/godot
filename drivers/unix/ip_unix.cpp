@@ -38,7 +38,8 @@
 // We could drop this file once we up our API level to 24,
 // where the NDK's ifaddrs.h supports to needed getifaddrs.
 #include <thirdparty/misc/ifaddrs-android.h>
-#else
+#elif !defined(SWITCH_ENABLED)
+// Horizon OS does not provide `getifaddrs()`; `get_local_interfaces()` reports nothing there.
 #ifdef __FreeBSD__
 #include <sys/types.h>
 #endif
@@ -116,6 +117,9 @@ void IPUnix::_resolve_hostname(List<IPAddress> &r_addresses, const String &p_hos
 }
 
 void IPUnix::get_local_interfaces(HashMap<String, Interface_Info> *r_interfaces) const {
+#if defined(SWITCH_ENABLED)
+	// Not supported.
+#else
 	struct ifaddrs *ifAddrStruct = nullptr;
 	struct ifaddrs *ifa = nullptr;
 	int family;
@@ -150,6 +154,7 @@ void IPUnix::get_local_interfaces(HashMap<String, Interface_Info> *r_interfaces)
 	if (ifAddrStruct != nullptr) {
 		freeifaddrs(ifAddrStruct);
 	}
+#endif // SWITCH_ENABLED
 }
 
 void IPUnix::make_default() {

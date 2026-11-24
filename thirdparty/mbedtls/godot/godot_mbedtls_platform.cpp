@@ -34,10 +34,20 @@
 #include "core/os/os.h"
 
 #include <mbedtls/build_info.h>
+#include <mbedtls/platform_time.h>
 #include <mbedtls/threading.h>
 #include <tf-psa-crypto/build_info.h>
 
 extern "C" {
+#ifdef MBEDTLS_PLATFORM_MS_TIME_ALT
+// Some POSIX-like libc implementations (e.g. newlib on Horizon OS) do not define
+// `_POSIX_VERSION`, which makes mbedTLS' own `mbedtls_ms_time()` unavailable.
+mbedtls_ms_time_t mbedtls_ms_time(void) {
+	ERR_FAIL_NULL_V(OS::get_singleton(), 0);
+	return (mbedtls_ms_time_t)OS::get_singleton()->get_ticks_msec();
+}
+#endif
+
 #ifdef MBEDTLS_PLATFORM_ZEROIZE_ALT
 static void *(*const volatile memset_func)(void *, int, size_t) = memset;
 
