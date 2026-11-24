@@ -770,3 +770,61 @@ State after the second iteration (Mobile renderer corpus, 73 stages, all contain
 
 Verdict: the pipeline is viable. `uam` accepts the dialect (spec-constant block, flat bindings,
 combined samplers) for every shader that does not use fp16 or a std430-packed push-constant block.
+
+---
+
+## 15. P2 first cut (in progress)
+
+Added, and building/linking against `libdeko3d` (or `libdeko3dd` for validation):
+`deko3d_presenter.{h,cpp}`, `display_server_switch.{h,cpp}`, plus glue helpers for the default window
+(`switch_glue_get_default_window`, `nwindowSetDimensions`/`nwindowGetDimensions`) and
+`DisplayServerSwitch::register_switch_driver()` called from `main()`.
+
+- `Deko3DPresenter` owns a `DkDevice` (`DepthZeroToOne | OriginUpperLeft`), a graphics+compute queue, a
+  3-image `DkSwapchain` on `nwindowGetDefault()`, and a command buffer; each frame it acquires an image,
+  binds it, sets viewport/scissor, clears and presents. It recreates the swapchain on dock/undock
+  (`appletGetOperationMode`: 1280x720 / 1920x1080) and drops the old buffers first, because the window
+  refuses new dimensions while buffers are registered.
+- `DisplayServerSwitch` registers as display driver `"switch"` (the table keeps headless last, so
+  `"default"` selects it) and implements the full `DisplayServer` interface; `swap_buffers()` presents.
+  The dummy rasterizer calls it through `RasterizerDummy::end_frame`.
+- The rendering driver list is still `{"dummy"}`: `DEKO3D_ENABLED`/`drivers/deko3d` arrive with the
+  actual `RenderingDeviceDriver` in P4, so `--rendering-method dummy --rendering-driver dummy` is the
+  supported combination.
+- Link order matters: `-ldeko3d[d]` must come **before** `-lnx` (its debug build resolves
+  `nvGpuChannel*`/`errorApplication*` from libnx).
+
+Not done in P2 yet: input driver, audio, and the RenderingDevice driver itself.
+
+---
+
+## 16. First project run on P2 (pack + swapchain)
+
+`last-pod-home.pck` loaded, the main scene ran and the swapchain presented a solid colour, docked and
+handheld. Fixes from that run:
+
+- `window_set_vsync_mode()` / `window_get_vsync_mode()` are implemented (they were falling back to the
+  base class, which warns and returns `VSYNC_ENABLED`, spamming the log once per frame because the game
+  sets the mode every frame). The mode drives `dkSwapchainSetSwapInterval` (1 = paced, 0 = immediate).
+- `mouse_set_mode()` is a no-op override: the game calls `Input.set_mouse_mode()`, which otherwise warns.
+- The Plus-to-quit path logs the pad button mask (once a second while something is held) so a pad that
+  never registers is visible in the log instead of looking like a dead button.
+- **Bug found from that log**: the mask never printed, i.e. `padUpdate()` reported nothing. Cause:
+  `padConfigureInput()` was never called, so the application's supported style set was empty and libnx
+  ignored every controller. libnx requires `padConfigureInput(1, HidNpadStyleSet_NpadStandard)` before
+  `padInitialize*` (every devkitPro example does it). Fixed; a startup warning now reports an empty
+  style set. This is the classic libnx pad trap and would have broken the real input driver in P7 too.
+
+Still open from that run: `Can't emit non-existing signal "script_changed"/"property_list_changed"`
+(debug-only diagnostics, PLAN.md §13).
+
+### Exit path and the launcher
+
+Plus-quit works (`Switch: pad buttons down 0x400` then `quit requested (Plus)`, exit code 0), but with
+Sphaira the whole menu closed: Sphaira chainloads NROs with `envSetNextLoad`, so it is replaced by the
+game and there is no parent applet to resume - Horizon then shows the HOME menu. hbmenu keeps itself
+resident, which is why the same build returned to hbmenu earlier.
+
+Added `relaunch_on_exit.txt` (path to the launcher's NRO, read from the app dir at exit): when present
+and the loader supports `envSetNextLoad`, the engine chainloads it on quit, which is the only way to
+land back in a chainloading menu. Kept opt-in so the default exit behaviour is unchanged.

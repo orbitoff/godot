@@ -103,6 +103,8 @@ void OS_Switch::initialize_core() {
 
 	if (switch_glue_input_init() != 0) {
 		WARN_PRINT("Switch: hid initialization failed; the Plus button will not quit the engine.");
+	} else if (switch_glue_pad_style() == 0) {
+		WARN_PRINT("Switch: no controller style is available; buttons will not register.");
 	}
 
 	set_cwd(get_app_dir());
@@ -167,8 +169,17 @@ void OS_Switch::run() {
 		if (!switch_glue_applet_main_loop()) {
 			break;
 		}
-		if (switch_glue_exit_requested()) {
-			// No input driver yet: the Plus button is the only way to quit without the HOME menu.
+		// No input driver yet: Plus is the way out without the HOME menu.
+		const uint64_t buttons = switch_glue_pad_update();
+		if (buttons != 0) {
+			static uint64_t last_report = 0;
+			const uint64_t now = get_ticks_usec();
+			if (now - last_report > 1000000) {
+				last_report = now;
+				print_line(vformat("Switch: pad buttons down 0x%x", buttons));
+			}
+		}
+		if (buttons & SWITCH_GLUE_BUTTON_PLUS) {
 			print_line("Switch: quit requested (Plus).");
 			break;
 		}
@@ -177,6 +188,21 @@ void OS_Switch::run() {
 		}
 		if (Main::iteration()) {
 			break;
+		}
+	}
+
+	// Homebrew launched from a menu that chainloaded us has no parent to return to: exiting lands on
+	// the HOME menu. `relaunch_on_exit.txt` (a path to the launcher's NRO) asks the loader to start
+	// that instead, so quitting returns to the menu the user came from.
+	const String relaunch_file = get_app_dir().path_join("relaunch_on_exit.txt");
+	if (FileAccess::exists(relaunch_file) && switch_glue_has_next_load()) {
+		const String target = FileAccess::get_file_as_string(relaunch_file).strip_edges();
+		if (target.is_empty()) {
+			WARN_PRINT("Switch: relaunch_on_exit.txt is empty, exiting to the HOME menu.");
+		} else if (switch_glue_set_next_load(target.utf8().get_data()) == 0) {
+			print_line(vformat("Switch: relaunching '%s' on exit.", target));
+		} else {
+			WARN_PRINT(vformat("Switch: cannot chainload '%s' on exit; this loader does not support envSetNextLoad.", target));
 		}
 	}
 

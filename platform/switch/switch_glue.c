@@ -150,6 +150,8 @@ int32_t switch_glue_input_init(void) {
 	if (R_FAILED(hidInitialize())) {
 		return -1;
 	}
+	// Without this the supported style set is empty and `padUpdate` reports no buttons at all.
+	padConfigureInput(1, HidNpadStyleSet_NpadStandard);
 	padInitializeAny(&s_pad);
 	s_pad_initialized = 1;
 	return 0;
@@ -162,12 +164,59 @@ void switch_glue_input_exit(void) {
 	}
 }
 
-int32_t switch_glue_exit_requested(void) {
+int32_t switch_glue_has_next_load(void) {
+	return envHasNextLoad() ? 1 : 0;
+}
+
+int32_t switch_glue_set_next_load(const char *p_path) {
+	if (p_path == NULL || *p_path == '\0' || !envHasNextLoad()) {
+		return -1;
+	}
+
+	// The argv string must let the loader reconstruct `argv[0]`, hence the quotes.
+	char argv[512];
+	snprintf(argv, sizeof(argv), "\"%s\"", p_path);
+
+	return R_SUCCEEDED(envSetNextLoad(p_path, argv)) ? 0 : -1;
+}
+
+uint32_t switch_glue_pad_style(void) {
+	if (!s_pad_initialized) {
+		return 0;
+	}
+	return padGetStyleSet(&s_pad);
+}
+
+uint64_t switch_glue_pad_update(void) {
 	if (!s_pad_initialized) {
 		return 0;
 	}
 	padUpdate(&s_pad);
-	return (padGetButtonsDown(&s_pad) & HidNpadButton_Plus) != 0 ? 1 : 0;
+	return (uint64_t)padGetButtonsDown(&s_pad);
+}
+
+void *switch_glue_get_default_window(void) {
+	return (void *)nwindowGetDefault();
+}
+
+void switch_glue_window_set_dimensions(void *p_window, uint32_t p_width, uint32_t p_height) {
+	if (p_window != NULL) {
+		nwindowSetDimensions((NWindow *)p_window, p_width, p_height);
+	}
+}
+
+void switch_glue_window_get_dimensions(void *p_window, uint32_t *r_width, uint32_t *r_height) {
+	uint32_t width = 1280;
+	uint32_t height = 720;
+	if (p_window != NULL) {
+		nwindowGetDimensions((NWindow *)p_window, &width, &height);
+	}
+	if (r_width != NULL) {
+		*r_width = width;
+	}
+	if (r_height != NULL) {
+		*r_height = height;
+	}
 }
 
 int32_t switch_glue_is_directory(const char *p_path) {

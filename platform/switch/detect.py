@@ -159,7 +159,8 @@ def configure(env: "SConsEnvironment"):
     env.Append(LIBPATH=[libnx_dir + "/lib"])
     if os.path.isdir(portlibs_dir + "/lib"):
         env.Append(LIBPATH=[portlibs_dir + "/lib"])
-    env.Append(LIBS=["nx"])
+    # deko3d before libnx: static link order, its debug build resolves symbols from libnx.
+    env.Append(LIBS=["deko3dd" if env["switch_deko3d_debug"] else "deko3d", "nx"])
 
     # The default archives hold non-PIC objects whose RTTI tables land in `.rodata`, which `-z text`
     # rejects; `lib/pic` must be searched first.

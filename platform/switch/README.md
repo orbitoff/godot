@@ -168,8 +168,22 @@ executable (`godot.nro` -> `godot.pck`).
 
 ## Run
 
-The display server for this platform is not implemented yet (P2), so the engine currently runs with
-the built-in headless display server:
+There is now a real display server (`DisplayServerSwitch`) that owns a **deko3d swapchain** and presents
+a solid colour every frame, plus the built-in headless one. The RenderingDevice backend (P4) is not
+written yet, so the renderer is still `dummy`: nothing is drawn by the engine, but the swapchain, vsync,
+dock/undock and resolution switching are exercised.
+
+`args.txt` for a normal run:
+
+```
+--rendering-method dummy --rendering-driver dummy
+```
+
+Expected: a dark blue-grey screen at the display's refresh rate, `Switch: quit requested (Plus).` exiting
+on the Plus button. The log reports the swapchain size (`1280x720` handheld, `1920x1080` docked) through
+`Switch: %s on %s, ...` diagnostics and the app-dir listing.
+
+The headless path is still available:
 
 ```bash
 # Copy bin/godot.switch.template_debug.arm64.nro to the SD card, e.g. sdmc:/switch/godot/godot.nro
@@ -224,8 +238,23 @@ address (i.e. when the NRO was started by `nxlink` or by hbmenu's netloader).
 ## Quitting
 
 There is no input driver yet, so the engine cannot receive a "quit" event from a project. Pressing
-**Plus** on the controller exits cleanly (the same as pressing HOME, but without leaving the homebrew
-hanging). This is temporary and will be replaced by the real input driver.
+**Plus** on the controller exits cleanly. While any button is held the log prints
+`Switch: pad buttons down 0x...` once a second, which is how to check that the pad is being read at all
+(the engine does not forward input to the game yet - that is P7).
+
+### Returning to the launcher on exit
+
+Homebrew menus that **chainload** an NRO (Sphaira does) replace themselves with it, so when Godot
+exits there is no parent to return to and Horizon shows the HOME menu. If the launcher supports
+`envSetNextLoad`, Godot can start it again on exit: put the launcher's path in a file next to the NRO:
+
+```
+sdmc:/switch/last-pod-home/relaunch_on_exit.txt      ->  sdmc:/switch/sphaira/sphaira.nro
+```
+
+On quit the log then says `Switch: relaunching '<path>' on exit.` and the menu comes back. Without
+that file the behaviour is untouched (exit to HOME). This is the only way to get "quit to the menu"
+from inside the app - the alternative is launching Godot from a menu that stays resident (hbmenu does).
 
 ## Not implemented yet
 

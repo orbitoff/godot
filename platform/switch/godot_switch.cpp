@@ -28,6 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#include "display_server_switch.h"
 #include "os_switch.h"
 #include "switch_glue.h"
 
@@ -162,6 +163,8 @@ int main(int argc, char *argv[]) {
 	switch_glue_nxlink_connect();
 
 	godot_init_profiler();
+
+	DisplayServerSwitch::register_switch_driver();
 
 	OS_Switch os;
 

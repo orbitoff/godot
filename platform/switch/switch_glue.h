@@ -59,10 +59,21 @@ void switch_glue_sleep_ns(uint64_t p_nanoseconds);
 uint64_t switch_glue_tick(void);
 uint64_t switch_glue_tick_freq(void);
 
-// Minimal input: only what the engine needs to quit cleanly (see `OS_Switch::run`).
+// Minimal input: only what the engine itself needs (see `OS_Switch::run`).
+#define SWITCH_GLUE_BUTTON_PLUS (1ULL << 10)
 int32_t switch_glue_input_init(void);
 void switch_glue_input_exit(void);
-int32_t switch_glue_exit_requested(void);
+uint64_t switch_glue_pad_update(void);
+uint32_t switch_glue_pad_style(void);
+
+// Chainloads `p_path` when this process exits (libnx `envSetNextLoad`). Returns 0 on success.
+int32_t switch_glue_set_next_load(const char *p_path);
+int32_t switch_glue_has_next_load(void);
+
+// Default window and its dimensions, for the deko3d swapchain.
+void *switch_glue_get_default_window(void);
+void switch_glue_window_set_dimensions(void *p_window, uint32_t p_width, uint32_t p_height);
+void switch_glue_window_get_dimensions(void *p_window, uint32_t *r_width, uint32_t *r_height);
 
 int32_t switch_glue_is_directory(const char *p_path);
 int64_t switch_glue_file_size(const char *p_path);
