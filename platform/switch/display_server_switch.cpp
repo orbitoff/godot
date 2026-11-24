@@ -30,6 +30,12 @@
 
 #include "display_server_switch.h"
 
+#if defined(DEKO3D_ENABLED)
+#include "drivers/deko3d/rendering_context_driver_deko3d.h"
+#endif
+#include "servers/rendering/rendering_device.h"
+#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+
 #include "core/input/input.h"
 #include "servers/display/native_menu.h"
 #include "servers/rendering/dummy/rasterizer_dummy.h"
@@ -37,8 +43,61 @@
 
 DisplayServer *DisplayServerSwitch::create_func(const String &p_rendering_driver, DisplayServerEnums::WindowMode p_mode, DisplayServerEnums::VSyncMode p_vsync_mode, uint32_t p_flags, const Vector2i *p_position, const Vector2i &p_resolution, int p_screen, DisplayServerEnums::Context p_context, int64_t p_parent_window, Error &r_error) {
 	r_error = OK;
+
+	if (p_rendering_driver == "deko3d") {
+		DisplayServerSwitch *display_server = memnew(DisplayServerSwitch);
+		r_error = display_server->_create_rendering_device();
+		if (r_error != OK) {
+			memdelete(display_server);
+			return nullptr;
+		}
+		return display_server;
+	}
+
 	RasterizerDummy::make_current();
 	return memnew(DisplayServerSwitch());
+}
+
+Error DisplayServerSwitch::_create_rendering_device() {
+	rendering_context = memnew(RenderingContextDriverDeko3D);
+	Error err = rendering_context->initialize();
+	if (err != OK) {
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+		return err;
+	}
+
+	Deko3DSurfaceData surface_data;
+	surface_data.window = switch_glue_get_default_window();
+	surface_data.width = (uint32_t)presenter.get_size().width;
+	surface_data.height = (uint32_t)presenter.get_size().height;
+	err = rendering_context->window_create(DisplayServerEnums::MAIN_WINDOW_ID, &surface_data);
+	if (err != OK) {
+		return err;
+	}
+	rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, surface_data.width, surface_data.height);
+
+	rendering_device = memnew(RenderingDevice);
+	err = rendering_device->initialize(rendering_context, DisplayServerEnums::MAIN_WINDOW_ID);
+	if (err != OK) {
+		memdelete(rendering_device);
+		rendering_device = nullptr;
+		return err;
+	}
+
+	// The swapchain used by `RenderingDevice::swap_buffers()` is created per screen, not by `initialize()`.
+	err = rendering_device->screen_create(DisplayServerEnums::MAIN_WINDOW_ID);
+	if (err != OK) {
+		ERR_PRINT("Switch: failed to create the swapchain for the screen.");
+		return err;
+	}
+
+	// Without this the RenderingServer creates the compositor through a null function pointer and dies
+	// without a message the moment it initializes.
+	RendererCompositorRD::make_current();
+
+	print_line("Switch: rendering device created with deko3d.");
+	return OK;
 }
 
 void DisplayServerSwitch::register_switch_driver() {
@@ -97,5 +156,14 @@ void DisplayServerSwitch::window_set_vsync_mode(DisplayServerEnums::VSyncMode p_
 }
 
 void DisplayServerSwitch::swap_buffers() {
+	if (rendering_device) {
+		static bool first_present = true;
+		if (first_present) {
+			first_present = false;
+			print_line("Switch: presenting the first rendered frame.");
+		}
+		rendering_device->swap_buffers(true);
+		return;
+	}
 	presenter.present();
 }

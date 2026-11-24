@@ -252,7 +252,10 @@ exits there is no parent to return to and Horizon shows the HOME menu. If the la
 sdmc:/switch/last-pod-home/relaunch_on_exit.txt      ->  sdmc:/switch/sphaira/sphaira.nro
 ```
 
-On quit the log then says `Switch: relaunching '<path>' on exit.` and the menu comes back. Without
+The file may point at an NRO or at its folder (the NRO inside is picked automatically, as the launcher
+does). On quit the log says `Switch: relaunching '<path>' (<n> bytes) on exit.`; if it says
+`Switch: relaunch target '<path>' not found` the path is wrong. A resolved path that still lands on the
+HOME menu means the loader refused the chainload. Without
 that file the behaviour is untouched (exit to HOME). This is the only way to get "quit to the menu"
 from inside the app - the alternative is launching Godot from a menu that stays resident (hbmenu does).
 

@@ -42,7 +42,7 @@
 #include <cstring>
 
 // Identifies the running binary; every build produces a `.nro` of the same size.
-#define SWITCH_PLATFORM_BUILD __DATE__ " " __TIME__
+#include "switch_build_stamp.h"
 
 static String _app_dir_from_argv(int p_argc, char *p_argv[]) {
 	if (p_argc < 1 || p_argv[0] == nullptr || p_argv[0][0] == '\0') {

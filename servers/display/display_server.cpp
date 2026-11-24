@@ -49,6 +49,9 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 #include "servers/rendering/rendering_device.h"
 #endif
 
+#if defined(DEKO3D_ENABLED)
+#include "drivers/deko3d/rendering_context_driver_deko3d.h"
+#endif
 #if defined(VULKAN_ENABLED)
 #include "drivers/vulkan/rendering_context_driver_vulkan.h"
 #endif
@@ -2146,8 +2149,13 @@ bool DisplayServer::is_rendering_device_supported() {
 
 	RenderingContextDriver *rcd = nullptr;
 
+#if defined(DEKO3D_ENABLED)
+	rcd = memnew(RenderingContextDriverDeko3D);
+#endif
 #if defined(VULKAN_ENABLED)
-	rcd = memnew(RenderingContextDriverVulkan);
+	if (rcd == nullptr) {
+		rcd = memnew(RenderingContextDriverVulkan);
+	}
 #endif
 #ifdef D3D12_ENABLED
 	if (rcd == nullptr) {
@@ -2228,8 +2236,13 @@ bool DisplayServer::can_create_rendering_device() {
 
 	RenderingContextDriver *rcd = nullptr;
 
+#if defined(DEKO3D_ENABLED)
+	rcd = memnew(RenderingContextDriverDeko3D);
+#endif
 #if defined(VULKAN_ENABLED)
-	rcd = memnew(RenderingContextDriverVulkan);
+	if (rcd == nullptr) {
+		rcd = memnew(RenderingContextDriverVulkan);
+	}
 #endif
 #ifdef D3D12_ENABLED
 	if (rcd == nullptr) {

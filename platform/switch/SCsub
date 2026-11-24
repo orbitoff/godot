@@ -23,3 +23,14 @@ prog = env_switch.add_program("#bin/godot", sources)
 # Declared as a real target (instead of a post-action) so SCons tracks the `.nro`: it is rebuilt
 # whenever the ELF changes, and removed by `scons -c`.
 env_switch.CommandNoCache(str(prog[0]) + ".nro", prog, env_switch.Run(platform_switch_builders.make_nro))
+
+# Regenerated on every build so the stamp inside the binary identifies the build: a `__DATE__` literal
+# only refreshes when its translation unit happens to be recompiled.
+stamp = env_switch.CommandNoCache(
+    "switch_build_stamp.h",
+    [],
+    platform_switch_builders.make_build_stamp,
+)
+env_switch.AlwaysBuild(stamp)
+env_switch.Depends(env_switch.Object("godot_switch" + env_switch["OBJSUFFIX"], "godot_switch.cpp"), stamp)
+env_switch.Depends(env_switch.Object("os_switch" + env_switch["OBJSUFFIX"], "os_switch.cpp"), stamp)

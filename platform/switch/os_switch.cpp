@@ -192,15 +192,27 @@ void OS_Switch::run() {
 	}
 
 	// Homebrew launched from a menu that chainloaded us has no parent to return to: exiting lands on
-	// the HOME menu. `relaunch_on_exit.txt` (a path to the launcher's NRO) asks the loader to start
-	// that instead, so quitting returns to the menu the user came from.
+	// the HOME menu. `relaunch_on_exit.txt` (path to the launcher's NRO, or to its folder) asks the
+	// loader to start that instead, so quitting returns to the menu the user came from.
 	const String relaunch_file = get_app_dir().path_join("relaunch_on_exit.txt");
-	if (FileAccess::exists(relaunch_file) && switch_glue_has_next_load()) {
-		const String target = FileAccess::get_file_as_string(relaunch_file).strip_edges();
+	if (FileAccess::exists(relaunch_file)) {
+		String target = FileAccess::get_file_as_string(relaunch_file).strip_edges();
 		if (target.is_empty()) {
 			WARN_PRINT("Switch: relaunch_on_exit.txt is empty, exiting to the HOME menu.");
+		} else if (switch_glue_is_directory(target.utf8().get_data())) {
+			// A folder: pick the NRO inside it, the way the launcher itself is started.
+			char found[512];
+			if (switch_glue_find_nro_in(target.utf8().get_data(), found, sizeof(found)) == 0) {
+				target = String(found);
+			}
+		}
+		// `envSetNextLoad()` does not validate the path: an unknown file still reports success and then
+		// the console just goes home, so the target is checked here.
+		const int64_t size = switch_glue_file_size(target.utf8().get_data());
+		if (size < 0) {
+			WARN_PRINT(vformat("Switch: relaunch target '%s' not found, exiting to the HOME menu.", target));
 		} else if (switch_glue_set_next_load(target.utf8().get_data()) == 0) {
-			print_line(vformat("Switch: relaunching '%s' on exit.", target));
+			print_line(vformat("Switch: relaunching '%s' (%d bytes) on exit.", target, size));
 		} else {
 			WARN_PRINT(vformat("Switch: cannot chainload '%s' on exit; this loader does not support envSetNextLoad.", target));
 		}

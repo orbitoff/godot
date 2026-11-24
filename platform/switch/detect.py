@@ -74,9 +74,11 @@ def get_flags():
         # The editor cannot run on the console: templates only.
         "target": "template_release",
         "use_static_cpp": True,
-        # No Vulkan/OpenGL drivers on Horizon OS; deko3d is added in P2.
+        # Horizon OS has no Vulkan/OpenGL: deko3d is the only RenderingDevice driver.
         "vulkan": False,
         "opengl3": False,
+        "deko3d": True,
+        "supported": ["deko3d"],
         # PCRE2's SLJIT allocates executable memory through <sys/mman.h>, which newlib lacks.
         "builtin_pcre2_with_jit": False,
     }
@@ -129,6 +131,8 @@ def configure(env: "SConsEnvironment"):
         )
 
     env.Append(CPPDEFINES=["SWITCH_ENABLED", "UNIX_ENABLED", "__SWITCH__"])
+    if env["deko3d"]:
+        env.AppendUnique(CPPDEFINES=["DEKO3D_ENABLED"])
 
     # Jolt has no Horizon OS path; its BSD profile uses __builtin_trap() and POSIX semaphores
     # (the Linux one needs prctl).

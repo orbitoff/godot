@@ -32,6 +32,9 @@
 
 #include "deko3d_presenter.h"
 #include "servers/display/display_server.h"
+#include "servers/rendering/rendering_context_driver.h"
+
+class RenderingDevice;
 
 class InputEvent;
 class NativeMenu;
@@ -42,12 +45,20 @@ class DisplayServerSwitch : public DisplayServer {
 	NativeMenu *native_menu = nullptr;
 	Callable input_event_callback;
 
+	// deko3d RenderingDevice path (`--rendering-driver deko3d`). When it is in use the presenter is
+	// only kept for the display size bookkeeping, not for drawing.
+	RenderingContextDriver *rendering_context = nullptr;
+	RenderingDevice *rendering_device = nullptr;
+
 	Deko3DPresenter presenter;
 	int operation_mode = -1;
 	DisplayServerEnums::VSyncMode vsync_mode = DisplayServerEnums::VSyncMode::VSYNC_ENABLED;
 
+	Error _create_rendering_device();
+
 	static Vector<String> get_rendering_drivers_func() {
 		Vector<String> drivers;
+		drivers.push_back("deko3d");
 		drivers.push_back("dummy");
 		return drivers;
 	}

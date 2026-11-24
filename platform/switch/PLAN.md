@@ -828,3 +828,310 @@ resident, which is why the same build returned to hbmenu earlier.
 Added `relaunch_on_exit.txt` (path to the launcher's NRO, read from the app dir at exit): when present
 and the loader supports `envSetNextLoad`, the engine chainloads it on quit, which is the only way to
 land back in a chainloading menu. Kept opt-in so the default exit behaviour is unchanged.
+
+---
+
+## 17. P4 (first slice): deko3d RenderingDevice driver
+
+`drivers/deko3d/` exists and both templates link with it:
+
+| File | Purpose |
+| --- | --- |
+| `deko3d_common.h/.cpp` | slot layout (14 UBO / 16 SSBO / 32 textures / 8 images), format, primitive, blend, compare, stencil, wrap, cull mappings |
+| `rendering_context_driver_deko3d.h/.cpp` | owns the single `DkDevice` + `DkQueue`, surfaces (opaque native window + size + vsync) |
+| `rendering_device_driver_deko3d.h/.cpp` | the 152-virtual driver: memory, buffers (incl. persistent dynamic ring), textures + views, samplers, vertex formats, fences, queues, pools, command buffers, swapchain + present, render passes/framebuffers (emulated), shaders from DKSH, uniform sets, pipelines, commands |
+| `rendering_shader_container_deko3d.h/.cpp` | container format `UDEK`, per-stage payload = baked DKSH (`DKSH` magic); `_set_code_from_spirv()` refuses, because baking happens on the host |
+
+Build wiring: `deko3d` SCons option (default on), `drivers/SCsub`, `DEKO3D_ENABLED` in `detect.py`,
+`supported = ["deko3d"]`, `display_server.cpp` (`can_create_rendering_device()` /
+`is_rendering_device_supported()` try it first), and `DisplayServerSwitch` creates the context driver
+plus `RenderingDevice` when `--rendering-driver deko3d` is passed, presenting through
+`RenderingDevice::swap_buffers()` instead of the temporary clear.
+
+Notes / known limits:
+
+- One device and one queue for the whole process (Horizon has a single GPU channel); the queue is owned
+  by the context driver so the swapchain and the driver share it.
+- Surface IDs are 1-based so 0 keeps meaning "invalid".
+- Indirect draws with a count buffer, raytracing, VRS, timestamps and native texture wrapping are not
+  supported and report as such instead of silently misbehaving.
+- Still missing for a frame to actually draw: descriptor-set memory for textures/images/samplers
+  (P4b), which needs the slot layout that the bake step emits, and the DKSH payload itself (P5).
+
+Next: P4b (descriptor sets + draw path, verified with a triangle drawn through RenderingDevice), then
+P5 (bake with `uam` at export, including the fp16/std140 rewrites from P1.5).
+
+### Relaunch-on-exit, take 2
+
+The first attempt logged `relaunching '<path>' on exit` (so `envSetNextLoad()` returned success) and the
+console still went to the HOME menu. `envSetNextLoad()` **does not validate the path**: it records the
+string and reports success, so a wrong or missing file is indistinguishable from the loader ignoring the
+request. Now the engine checks the target before handing it over:
+
+- `relaunch_on_exit.txt` may point at an NRO *or* at its folder (`switch_glue_find_nro_in()` picks the
+  NRO inside it, the same rule the launcher uses);
+- a missing target prints `Switch: relaunch target '<path>' not found, exiting to the HOME menu.`;
+- a valid one prints `Switch: relaunching '<path>' (<n> bytes) on exit.`, so the size in the log proves
+  the path resolves.
+
+If the log shows a resolved target and the HOME menu still comes up, the loader refused the chainload
+(Sphaira replaced itself when it launched the game, so there may be nothing left to hand over to). The
+reliable way to quit into a menu is launching from a resident one - hbmenu stays alive, so the same build
+returns to it.
+
+### P4a on hardware, first try
+
+`--rendering-method mobile --rendering-driver deko3d` aborted before any driver code ran:
+
+```
+Unknown renderer name 'mobile', aborting.
+```
+
+`main.cpp` builds the list of drivers valid for `forward_plus`/`mobile` from `VULKAN_ENABLED`,
+`D3D12_ENABLED` and `METAL_ENABLED`; an empty list is reported as "unknown renderer name", not as
+"unsupported driver". `DEKO3D_ENABLED` is now part of that list. Lesson: registering a driver means
+touching three places, not two - `DisplayServer`'s driver list, `display_server.cpp`'s RD probing, and
+`main.cpp`'s renderer/driver validation.
+
+### P4a on hardware, second try
+
+The driver got as far as reporting the device (`Deko3D deko3d - Forward Mobile - Using Device #0:
+NVIDIA - NVIDIA Tegra X1 (T214)`), then `RenderingDevice::initialize()` failed in frame setup:
+
+```
+ERROR: Failed to create frame data.
+```
+
+Cause: `semaphore_create()` returned ID 0 because deko3d has no semaphores, and `RenderingDevice` takes
+a false id to mean "creation failed". The driver now hands out a constant non-zero id (ordering comes
+from the single queue), and does the same for timestamp query pools, whose results read back as zeros.
+`timestamp_query_pool_get_results()` no longer leaves the caller's buffer untouched.
+
+Two smaller fixes from the same log: `device_get()` used `ERR_FAIL_UNSIGNED_INDEX` with a size of 0, so it
+always complained; and a command pool now owns the command buffers created from it, so
+`command_pool_free()` releases their `DkCmdBuf` and memblock (the "Pages in use exist at exit" report).
+
+### P4a on hardware, third try: RenderingDevice comes up, then a silent crash
+
+Two more fixes landed and the device now initializes end to end:
+
+```
+Deko3D deko3d - Forward Mobile - Using Device #0: NVIDIA - NVIDIA Tegra X1 (T214)
+Switch: rendering device created with deko3d.
+```
+
+and then the process dies with no further output - a fault or a deko3d abort, not an error path.
+
+Two diagnostics were added for that:
+
+- **`DkDeviceMaker.cbDebug`** is wired to an `ERR_PRINT` that includes deko3d's context string, result code
+  and message. In the debug build deko3d throws on API misuse; previously that happened off-log and
+  looked like a bare crash. This is now the first thing to look for in the next log.
+- A breadcrumb before the first present (`Switch: presenting the first rendered frame.`) separates
+  "crashed while the renderer was initializing" from "crashed while presenting".
+
+Also fixed: the build stamp. `__DATE__` is baked into `godot_switch.cpp`, so it only changed when that
+file happened to be recompiled - three different builds all reported `16:11:48`, which made the logs
+ambiguous. The stamp now comes from a generated `platform/switch/switch_build_stamp.h` (rebuilt on every
+build via `AlwaysBuild`), so `build <time>` in the log identifies the binary.
+
+### Locating the silent crash: driver call trace
+
+No `Switch: deko3d error` line, so the process is faulting rather than being rejected by deko3d, and
+Horizon gives no backtrace. The debug build now prints a short trace of the driver's entry points
+(`Switch: deko3d call <name>`, first 96 calls): the last line printed names the call that was executing
+when the process died, which is enough to localise the fault without a debugger. Remove it once P4b
+draws.
+
+### The silent crash: a null compositor factory
+
+The call trace showed the last thing that happened was `buffer_create` during `RenderingDevice::initialize`;
+**no driver call at all** followed, and the process died right after `Using "default" pen tablet driver...`,
+which is the line immediately before `RenderingServerDefault::init()`.
+
+Cause: `RendererCompositor::create()` calls through the `_create_func` function pointer, which is only set
+by `RasterizerDummy::make_current()` (dummy path) or `RendererCompositorRD::make_current()`. Every other
+display server that creates a RenderingDevice calls `RendererCompositorRD::make_current()` right after
+`rendering_device->initialize(...)`; `DisplayServerSwitch` did not, so RenderingServer called a null
+pointer and died silently. Fixed, together with the missing `rendering_device->screen_create()`, which is
+what creates the swapchain that `swap_buffers()` presents.
+
+### P4a: first real deko3d rejection (and why the debug callback matters)
+
+With the compositor fixed, the Mobile renderer started creating resources and deko3d aborted on the first
+texture:
+
+```
+dkMemBlockCreate - dk_memblock.cpp:159: misaligned size: maker->size (DK_MEMBLOCK_ALIGNMENT)
+```
+
+`DK_MEMBLOCK_ALIGNMENT` is 0x1000; the driver passed requested sizes straight to `dkMemBlockCreate`. Every
+allocation now goes through `_mem_block_create()`, which rounds up to that alignment, and texture/swapchain
+memory rounds up to `max(image layout alignment, DK_MEMBLOCK_ALIGNMENT)` (the per-image offset in a shared
+block has to keep the image alignment too).
+
+This is also the case that justified wiring `DkDeviceMaker.cbDebug`: deko3d's message names the exact call
+and the exact rule violated, which turns "silent crash" rounds into one-line fixes. Keep it enabled until
+P4b draws.
+
+### P4a: format capabilities and 3D images
+
+Two failures in the same log, both in the texture path:
+
+1. `Format 'D16_Unorm' does not support usage as depth-stencil attachment.` - `RenderingDevice` asks the
+   driver which usages a format supports (`texture_get_usages_supported_by_format()`), and the driver was
+   answering "everything" for every format. Depth/stencil formats now report only depth-stencil
+   attachment and sampling (copy bits only for the ones the 2D engine can handle); colour formats keep
+   colour attachment / storage / copies.
+2. `DkImageFlags_Usage2DEngine not supported with 3D images` - the 2D-engine flag was set for every
+   texture type. It is now only set for 1D/2D/cubemap images.
+
+Both are the kind of thing a Vulkan driver would silently accept and Tegra rejects, so the deko3d debug
+callback is paying for itself repeatedly.
+
+### P4a: image views and copy pitch
+
+All the renderer's default textures now create successfully. The next rejection was in the first upload:
+
+```
+dkCmdBufCopyBufferToImage - dk_image.cpp:153: cannot use layerOffset/layerCount in DkImageView with
+DkImageType_3D images
+```
+
+- `TextureInfo::view_get()` set a one-layer range on every view. For 3D images the slice is addressed by
+  the image rect's `z`, so the layer range is now only set for non-3D images.
+- Found next door while in there: `DkCopyBuf.rowLength` is measured in **texels**, but
+  `BufferTextureCopyRegion.row_pitch` is in **bytes**. The copy now divides by the format's pixel size
+  (and falls back to the region width), for both uploads and readbacks.
+
+### P4a: the GPU timeout on the first real frame
+
+The engine started and ran the main loop (with the expected shader failures), but the first submission
+put the GPU into a fault:
+
+```
+dkFenceWait: Queue (0) entered error state ... GPU timeout
+```
+
+Cause: swapchain framebuffers. `RenderingDevice` renders to the screen through a framebuffer that wraps
+the *acquired swapchain image*, not through render target textures. Mine carried an empty attachment
+list, so `command_begin_render_pass()` bound a null colour target, cleared it and submitted - the GPU
+never completed, and every later `dkQueueFlush()` threw, which is what killed the process on quit.
+
+Fixed: `FramebufferInfo` can now wrap a swapchain slot, allocated from the same pool as other
+framebuffers (it was `memnew`'d but freed through the allocator before), and `command_begin_render_pass()`
+binds `swap_chain->image_views[slot]`.
+
+Also made a dead queue non-fatal: `dkQueueIsInErrorState()` is checked before submitting or flushing, a
+single warning is printed, and the engine keeps running instead of throwing a dialog on exit.
+
+Remaining wall is unchanged and structural: no shader can be produced at runtime (`glslang` is not built
+for Switch, and SPIR-V cannot become DKSH on device), so the Mobile renderer runs with null shaders and
+draws nothing. That is P5.
+
+### P4a: the first submission, take 2
+
+The GPU still timed out on the first submit (`dkFenceWait: Queue (0) entered error state ... GPU
+timeout`) even with swapchain framebuffers fixed, and the same submit then failed a `dkSwapchainCreate`
+later on. The submit in question is an upload: `texture_create` x2, `command_buffer_end`,
+`command_queue_execute_and_present`.
+
+Two changes to make the next run conclusive:
+
+- **Every image is now created with `DkImageFlags_UsageRender`.** The engine clears textures by binding
+  them as render targets, and binding an image without that flag faults the GPU instead of failing
+  cleanly - a very plausible cause for a hang on the very first upload/clear.
+- The debug trace budget went from 96 to 400 calls, and the first 12 texture uploads print their exact
+  parameters (format, rect, `rowLength`, `imageHeight`, buffer offset, bytes per pixel, mip/layer counts),
+  so if the copy itself is at fault the numbers will show it (e.g. a row length in texels that is not
+  pitch-compatible, or a rect larger than the image).
+
+### P4a: narrowing the GPU timeout
+
+The upload parameters from the trace are sane (4x4 RGBA8, `rowLength=4`, `buf_off` stepping by 64), and
+they complete without faulting, so the 2D-engine copies are fine. The submit that hangs comes *after* the
+uploads and contains no copy at all, which leaves the clear/barrier path. Three changes:
+
+- `command_pipeline_barrier()` no longer emits `dkCmdBufBarrier(DkBarrier_Full, 0)`; deko3d orders hazards
+  within a command list, so the barrier was both unnecessary and a plausible stall source.
+- `command_clear_color_texture()` / `command_begin_render_pass()` now take **2D views** for render target
+  binding (`view_get(..., force_2d)`); sampling a cubemap keeps the cubemap view. Binding a cubemap view as
+  a target is not something deko3d accepts.
+- The clear path is traced too (`Switch: clear colour tex <format> type=... mip/layer`), and the trace
+  budget is 600 calls, so the next log shows exactly which command the hanging submit contains.
+
+Also: a dead queue no longer makes `swap_chain_resize()` fail (that produced the trailing
+`dkSwapchainCreate: initialization failure` plus a dialog after the fault).
+
+### P4a: the queue fault is not fatal any more, so the log runs long
+
+The engine now keeps running after the fault (the queue guard works): the log grew to 134k lines / 4 MB of
+shader failures instead of dying at the first submit. The single real fault is still one `dkFenceWait`
+reporting `GPU timeout`, and it happens on a submit that contains a `copy_buffer_to_texture` - after
+several earlier copies of the same kind succeeded.
+
+To pin the timeline, the debug build now prints:
+
+- `Switch: frame <n> begins` (first 12 and then every 200th frame),
+- `Switch: submit #<n> (<buffers>, <swapchains>, frame <k>)`,
+- `Switch: present #<n> slot <s> (<w>x<h>)`.
+
+That answers, in one run: how many frames were drawn, whether any present happened at all, and whether the
+fault follows a present (present path) or a copy (upload path).
+
+### P4a: timeline, and separating the two faults
+
+The timeline prints settled two things at once:
+
+- `Switch: submit #0 (1 buffer(s), 0 swapchain(s), frame 2)` - the fault happens on the **first submit
+  ever**, and it carries no swapchain, so presenting is not involved. It is an upload/clear submit.
+- Every `dkFenceWait`/`dkQueueFlush` after that reports the queue's stale error, which is why the log kept
+  growing with shader noise; the *only* real fault is that first submit.
+
+Also clarified by the user: the process keeps running with a black screen and only dies when quitting.
+That is the same error state being hit on teardown (`dkQueueWaitIdle` in `swap_chain_free()` and in the
+context driver's destructor throw once the queue has faulted), so teardown is now guarded as well.
+
+For the first submit, the remaining suspect is the cubemap uploads (`type=6`, faces 0..5 of a 4x4 cubemap):
+a single cube face is now copied through a 2D view, the same rule render targets follow. The upload trace
+budget is 512, and each line now carries the source buffer size and the computed byte extent, so an
+out-of-range read would be visible directly.
+
+### P4a: the GPU timeout was an unaligned copy source
+
+The last upload before `submit #0` is the one that faults:
+
+```
+Switch: upload R8_Unorm type=1 mip=0 layer=0 rect=(0,0,0 64x16x1) rowLength=64 imageHeight=16 buf_off=4364/16384
+```
+
+`4364` is not 16-byte aligned, while every earlier copy happened to land on a multiple of 64. deko3d's
+2D engine requires aligned source addresses and row pitches, so the copy faulted the GPU and the queue
+went into its permanent error state (which then surfaced as "GPU timeout" at the next `dkFenceWait`, and
+as a dialog on quit).
+
+Cause: `RenderingDevice::_texture_alignment()` is
+`lcm(format_pixel_size, api_trait_get(API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT))`, and the driver never
+overrode that trait, so it defaulted to 1 and RenderingDevice packed uploads back to back. The driver now
+reports `API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT = 16` and `API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP = 16`, which
+makes the engine align staging offsets and row pitches. A debug warning also fires if an unaligned source
+address ever reaches the driver again, instead of letting the GPU hang.
+
+### P4a: instrumenting the first submit
+
+Alignment was a real bug (the copy source moved from offset 4364 to 4400 once
+`API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT` was reported) but the fault survived it, so the copy is not
+necessarily what faults. Since the crash is reproducible without any input - the engine simply dies after
+running long enough - what matters is which commands `submit #0` contains.
+
+Each command buffer now records a short op list while recording (`copy_buffer_to_image <fmt> <w>x<h>
+mip/layer bufoff/row`, `clear_color <fmt>`, `clear_depth`, `begin_render_pass <swapchain|textures>`,
+`draw[_indexed] <count>`), and the first four submits print it:
+
+```
+Switch: submit #0 (1 buffer(s), 0 swapchain(s), frame 2)
+Switch:   op copy_buffer_to_image ...
+Switch:   op ...
+```
+
+That turns the next round into a definite answer instead of another hypothesis.

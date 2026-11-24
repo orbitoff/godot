@@ -54,3 +54,19 @@ def make_nro(target, source, env):
     )
 
     print(f"Switch: built {nro}")
+
+
+def make_build_stamp(target, source, env):
+    """Writes the header holding the build timestamp printed at startup."""
+    import datetime
+
+    stamp = datetime.datetime.now().strftime("%b %e %Y %H:%M:%S")
+    lines = [
+        "// Generated on every build; do not edit.",
+        "#pragma once",
+        '#define SWITCH_PLATFORM_BUILD "' + stamp + '"',
+        "",
+    ]
+    with open(str(target[0]), "w") as f:
+        f.write(chr(10).join(lines))
+    return 0
