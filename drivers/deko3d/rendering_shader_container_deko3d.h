@@ -50,6 +50,8 @@ protected:
 	virtual uint32_t _format() const override;
 	virtual uint32_t _format_version() const override;
 	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override;
+	virtual bool _bakes_from_source() const override { return true; }
+	virtual bool _set_code_from_source(const String &p_shader_name, const Vector<String> &p_stage_sources) override;
 };
 
 class RenderingShaderContainerFormatDeko3D : public RenderingShaderContainerFormat {

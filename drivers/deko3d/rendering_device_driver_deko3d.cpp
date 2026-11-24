@@ -1001,14 +1001,33 @@ RDD::ShaderID RenderingDeviceDriverDeko3D::shader_create_from_container(const Re
 				continue;
 		}
 
+		// A stage payload is a `.dksh` file as produced by `uam`:
+		//   DkshHeader{ magic, header_size, control_size, code_size, programs_offset, program_count }
+		//   [control block of control_size bytes, starting at byte 0]
+		//   [code of code_size bytes]
+		const uint32_t *words = (const uint32_t *)code.ptr();
+		const uint32_t control_size = words[2];
+		const uint32_t code_size = words[3];
+		ERR_CONTINUE_MSG(control_size < 24 || code_size == 0 || (uint32_t)code.size() < control_size + code_size,
+				"Switch: malformed DKSH payload.");
+
+		// deko3d copies the control block when the shader is initialized, so it only has to stay alive
+		// during this call.
+		LocalVector<uint8_t> control;
+		control.resize(control_size);
+		memcpy(control.ptr(), code.ptr(), control_size);
+
 		ShaderInfo::Stage &shader_stage = shader->stages[stage.shader_stage];
 		shader_stage.dk_stage = dk_stage;
-		shader_stage.memblock = _mem_block_create((uint32_t)code.size(), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+		shader_stage.memblock = _mem_block_create(Deko3DCommon::align_up(code_size, DK_SHADER_CODE_ALIGNMENT),
+				DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
 		ERR_CONTINUE(shader_stage.memblock == nullptr);
-		memcpy(dkMemBlockGetCpuAddr(shader_stage.memblock), code.ptr(), code.size());
+		memcpy(dkMemBlockGetCpuAddr(shader_stage.memblock), code.ptr() + control_size, code_size);
 
 		DkShaderMaker maker;
 		dkShaderMakerDefaults(&maker, shader_stage.memblock, 0);
+		maker.control = control.ptr();
+		maker.programId = 0;
 		dkShaderInitialize(&shader_stage.shader, &maker);
 		shader_stage.valid = dkShaderIsValid(&shader_stage.shader);
 		if (shader_stage.valid) {

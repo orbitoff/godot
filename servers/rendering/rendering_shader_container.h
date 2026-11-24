@@ -276,6 +276,11 @@ protected:
 	// This method will be called when set_code_from_spirv() is called.
 	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) = 0;
 
+	// Drivers whose toolchain consumes source instead of SPIR-V (deko3d) override this. Reflection has
+	// already been computed from the SPIR-V by then; this only produces the native code.
+	virtual bool _bakes_from_source() const { return false; }
+	virtual bool _set_code_from_source(const String &p_shader_name, const Vector<String> &p_stage_sources) { return false; }
+
 	void set_from_shader_reflection(const ReflectShader &p_reflection);
 	Error reflect_spirv(const String &p_shader_name, Span<RDC::ShaderStageSPIRVData> p_spirv, ReflectShader &r_shader);
 
@@ -295,6 +300,12 @@ public:
 	Vector<Shader> shaders;
 
 	bool set_code_from_spirv(const String &p_shader_name, Span<RDC::ShaderStageSPIRVData> p_spirv);
+
+	// True when the format bakes native code from the GLSL sources (see `_bakes_from_source`).
+	bool bakes_from_source() const { return _bakes_from_source(); }
+	bool set_code_from_source(const String &p_shader_name, const Vector<String> &p_stage_sources) {
+		return _set_code_from_source(p_shader_name, p_stage_sources);
+	}
 	RDC::ShaderReflection get_shader_reflection() const;
 	bool from_bytes(const PackedByteArray &p_bytes);
 	PackedByteArray to_bytes() const;

@@ -433,6 +433,11 @@ void ShaderBakerExportPlugin::_process_work_item(WorkItem p_work_item) {
 
 			// Compile shader binary from SPIR-V.
 			bool code_compiled = shader_container->set_code_from_spirv(p_work_item.shader_name, spirv_data);
+			// Drivers such as deko3d cannot consume SPIR-V: their toolchain compiles the GLSL sources,
+			// while the SPIR-V above only provided the reflection data.
+			if (shader_container->bakes_from_source()) {
+				code_compiled = shader_container->set_code_from_source(p_work_item.shader_name, p_work_item.stage_sources);
+			}
 			if (unlikely(!code_compiled)) {
 				ERR_PRINT("Failed to compile code to native for SPIR-V.");
 			} else {

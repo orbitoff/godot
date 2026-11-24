@@ -41,9 +41,19 @@ uint32_t RenderingShaderContainerDeko3D::_format_version() const {
 }
 
 bool RenderingShaderContainerDeko3D::_set_code_from_spirv(const ReflectShader &p_shader) {
-	// Baking happens on the host at export time; there is no shader compiler on the device.
-	ERR_PRINT("Shader is SPIR-V, but deko3d shaders must be pre-baked at export time.");
+	// Reflection came from the SPIR-V; the code itself is produced by `_set_code_from_source()`.
+	return true;
+}
+
+bool RenderingShaderContainerDeko3D::_set_code_from_source(const String &p_shader_name, const Vector<String> &p_stage_sources) {
+	// deko3d shaders come from `uam`, which only runs on a build host, so this is export-only.
+	// `platform/switch/tools/dksh_bake.py` does the GLSL rewriting (flat bindings, 460 builtins) and
+	// drives `uam`; this method only hands it the sources and reads the results back.
+#ifdef TOOLS_ENABLED
+	ERR_FAIL_V_MSG(false, "Switch: baking deko3d shaders from source requires the editor.");
+#else
 	return false;
+#endif
 }
 
 Ref<RenderingShaderContainer> RenderingShaderContainerFormatDeko3D::create_container() const {

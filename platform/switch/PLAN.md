@@ -1135,3 +1135,74 @@ Switch:   op ...
 ```
 
 That turns the next round into a definite answer instead of another hypothesis.
+
+---
+
+## 18. P5 (first slice): what baking actually requires
+
+Three facts were established empirically, and they shape the rest of the work.
+
+**1. `uam` is an OpenGL GLSL compiler, not a Vulkan one.** `layout(set = 0, binding = 0)`
+is rejected with `unrecognized layout identifier 'set'`; flattened `layout(binding = N)`
+compiles. So the export step must rewrite Godot's Vulkan GLSL before compiling, using the
+flat slot layout the driver binds against (uniform 0..13, storage 0..15, texture 0..31,
+image 0..7, push constants at 14).
+
+**2. `uam` needs GLSL 460 builtins.** `gl_VertexIndex`/`gl_InstanceIndex` are Vulkan
+spellings; `gl_VertexID`/`gl_InstanceID` compile.
+
+**3. The `.dksh` layout is** (verified against `uam` output and devkitPro's `CShader`):
+
+```
+DkshHeader { magic 'DKSH', header_size (24), control_size, code_size, programs_offset, program_count }
+[control block: control_size bytes, starting at file offset 0]
+[code: code_size bytes]
+```
+
+and deko3d consumes it as `dkShaderMakerDefaults(&maker, code_mem, code_offset)` +
+`maker.control = <control block>` + `dkShaderInitialize()`, with the code placed at
+`DK_SHADER_CODE_ALIGNMENT` (0x100).
+
+### Done
+
+- `shader_create_from_container()` now parses the DKSH header and initializes the stage exactly like the
+  devkitPro sample: control block copied into scratch memory, code copied into a memblock aligned to
+  `DK_SHADER_CODE_ALIGNMENT`, `programId = 0`.
+- `platform/switch/tools/dksh_bake.py`: the host-side baker. Rewrites Vulkan GLSL (flattened bindings,
+  push constants to std140 at slot 14, 460 builtins, `#version 460`), runs `uam` per stage, validates the
+  DKSH header, and returns the per-shader slot map. Verified against the real blit vertex shader from the
+  runtime log plus a descriptor-set fragment shader.
+
+### Remaining
+
+1. `RenderingShaderContainerDeko3D::_set_code_from_source()` + a hook so
+   `ShaderBakerExportPlugin` (editor/export/shader_baker) can hand the *GLSL sources* to it. The baker
+   currently only offers SPIR-V, which cannot become DKSH: reflection still comes from SPIR-V via
+   spirv-reflect, then the code is produced by `uam` from the sources.
+2. `ShaderBakerExportPluginPlatform` implementation for Switch (matches driver `deko3d`) registered by the
+   Switch export plugin, so exports bake the engine's shaders and the project's into the `.pck`.
+3. Runtime: make sure `ShaderRD` finds the baked cache inside the `.pck` (it already supports
+   `shader_cache_res_dir`; the export writes `shader_baker/<platform>/<driver>`).
+4. The two P1.5 items that the rewriter still has to do: skip `EXPLICIT_FP16` variants and map
+   specialization constants to the reserved UBO slot (15).
+
+### P5: the baker hook
+
+`RenderingShaderContainer` grew a source-baking hook, so a driver whose toolchain cannot consume SPIR-V can
+still use Godot's export-time shader baker:
+
+```
+virtual bool _bakes_from_source() const;                                   // default false
+virtual bool _set_code_from_source(name, const Vector<String> &sources);    // default false
+```
+
+`editor/export/shader_baker` now does: compile GLSL -> SPIR-V (glslang, host side) -> `set_code_from_spirv()`
+(reflection via spirv-reflect) -> then, if `bakes_from_source()`, `set_code_from_source()` for the native
+code. `RenderingShaderContainerDeko3D` reports `true` and returns success from `_set_code_from_spirv()`
+without code, deferring the actual shader to `uam`.
+
+`_set_code_from_source()` itself is still a stub: it has to write the sources to a temp file, run
+`platform/switch/tools/dksh_bake.py` (which already performs the GLSL rewrites and drives `uam`), and read
+the `.dksh` payloads back into `shaders[i].code_compressed_bytes`. That plus the
+`ShaderBakerExportPluginPlatform` registration is all that remains before a baked shader can reach the
+device; both are export-host-only code paths, which is why the Switch templates build clean without them.
