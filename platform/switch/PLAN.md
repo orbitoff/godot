@@ -1388,7 +1388,8 @@ Still broken:
 1. **~40 shader variants are missing from the `.pck`** (`variant_stages.is_empty()` at
    runtime), so some passes draw nothing. Whole passes are skipped by `ShaderRD`'s gap
    tolerance.
-2. **3D texture uploads are skipped** (need a compute copy path).
+2. **3D texture uploads work** (verified; see §23). Only the 2D-engine/blit path is unavailable for 3D,
+   which is correct: plain copies use the copy engine.
 3. **The debug prints must come out** once the remaining renderer work is done.
    They found bugs 1–19 but are scaffolding, not product.
 
@@ -1431,3 +1432,93 @@ export **must** run with `--rendering-method mobile`, because the baker bakes wh
 *editor's* renderer instantiates and `forward_plus` silently produces the wrong shader set.
 It also needs `python` on PATH — without it the baker does not run and the `.pck` comes out
 a few KB instead of four megabytes.
+
+## 23. A black screen that was neither the driver nor the pck
+
+After enabling 3D texture uploads, the boot splash and the whole canvas went black while the
+queue reported `queue error: 0`, and the log filled with `Parameter "shader" is null`.
+Reverting the uploads did not help, which ruled the driver out.
+
+The real cause: **`GODOT_VERSION_HASH` feeds every shader group hash**. A commit had landed at
+18:24 (`9dde069d03`) and the editor binary still predated it, so the bake ran under the old
+hash while the freshly built template computed the new one. Every lookup missed:
+
+```
+baked:   CanvasShaderRD/06bc212d.../....deko3d.cache
+runtime: CanvasShaderRD/2133bc6c...
+```
+
+The template then tried to compile GLSL at runtime, which deko3d cannot do, so the shaders were
+invalid, pipelines were null and nothing drew. Rebuilding the editor and re-exporting fixed it:
+the pck's group hashes became `2133bc6c...` and `12ecdfd7...`, exactly what the runtime asks for.
+
+**Rule**: the editor and the template must be built from the same commit. After any commit,
+rebuild the editor **before** exporting, or the `.pck` holds shaders for a hash nothing computes
+any more. Cheap check before deploying: compare the pck's `ShaderRD/<hash>` groups with the
+runtime's `Shader cache miss` lines.
+
+**Consequence**: the "3D copies corrupt GPU memory" conclusion drawn from these runs was wrong.
+The black screens were this hash mismatch, and the crash was a null pipeline reached with
+missing shaders. 3D uploads are measured separately instead.
+
+Two instrument mistakes from the same session, and both were the same mistake:
+
+- the first 3D readback ran **before** the upload submissions, so it printed uninitialised
+  image memory (`0x32`) that looked like corrupt data;
+- the second was scheduled after **slice 0**, so slices 1-3 legitimately held garbage and
+  looked like a driver bug.
+
+A readback must be gated on the *last* write it observes and on the fence covering it.
+
+## 24. 3D texture uploads, verified
+
+The copy path was right all along; the *test* was wrong. `ImageTexture3D.create()` binds as
+`create(format, width, height, depth, use_mipmaps, data)` — **format first** — and the smoke
+project passed `8, 8, 8, false, FORMAT_RGBA8, slices`, so `validate_3d_image()` rejected every
+volume with `Image format mismatch` and nothing ever reached the driver. Three hardware runs
+were spent on a GDScript argument-order bug.
+
+What finally proved the path, in one run:
+
+```
+SMOKE: 8x8x8 volume created 8x8x8
+Switch: 3D texture readback [ff0000ff x32 00ff00ff x8]
+```
+
+32 groups of `ff0000ff` is one 256-byte slice of red, then green starts: slice 0 and slice 1
+carry exactly the authored colours. Eight per-slice copies were issued
+(`upload ... type=2 mip=0 rect=(0,0,z 8x8x1)`), `queue error: 0`, and the app exited cleanly.
+
+Verified facts about the path:
+
+- the copy engine writes 3D images per slice; `DkImageRect.z` is honoured, so no compute copy
+  and no `DkImageFlags_Usage2DEngine` (invalid for 3D) are needed;
+- `DkCopyBuf.rowLength` is a byte pitch and `imageHeight` is the region height, as for 2D;
+- the destination view must not carry `layerOffset`/`layerCount` for 3D (deko3d rejects it).
+
+**Rule**: when a texture never appears in the upload trace, suspect the *creation* call before the
+driver. A rejected resource is silent unless you check `get_width()/get_depth()` after creating it.
+
+## 25. First real-project run (Last Pod Home)
+
+The real project (`C:\LastPodHome\game`, mobile + `driver.switch=deko3d`) was exported and
+run. Two findings, one fix:
+
+- **Fatal bug found and fixed**: a depth-only render pass (the 2048x2048 shadow map) called
+  `dkCmdBufBindRenderTarget(nullptr, depth)`, and deko3d's single-target helper always passes
+  an array of length 1, so it died with `view must not be null`. Colour targets are now
+  collected by attachment index and bound with `dkCmdBufBindRenderTargets(..., 0, depth)`
+  when a pass has none. `command_clear_depth_stencil_texture` had the same defect.
+- **Still not runnable**: `SceneShaderForwardMobile` creates one `shader.version_create()` per
+  distinct generated material code (`scene_shader_forward_mobile.cpp:187`). The bake only sees
+  versions that exist while the editor has the project loaded, so three material-shader
+  versions used by the real scene were never baked. At runtime those fall back to
+  `shader_compile_spirv_from_source`, which deko3d cannot do, so the pipelines are null and
+  the draws are skipped (341 warnings). Visually: splash fine, stray pixels, a white
+  background and an unreadable label, then an apparent hang (the log itself shows a clean
+  Plus-exit with code 0, so it is a stall, not a fault).
+
+**Next milestone for real projects**: make the baker instantiate every material shader in the
+project at export time, so all versions exist when `_customize_shader_version` runs. Until then
+the smoke project remains the debugging target; the real-project pack is kept at
+`bin/lph/last-pod-home.pck`.

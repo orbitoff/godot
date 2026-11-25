@@ -1940,7 +1940,8 @@ void RenderingDeviceDriverDeko3D::command_clear_depth_stencil_texture(CommandBuf
 	ERR_FAIL_NULL(texture);
 	_record_op(cmd, vformat("clear_depth %s", FORMAT_NAMES[texture->format]));
 	DkImageView *view = texture->view_get(p_subresources.base_mipmap, p_subresources.base_layer, true);
-	dkCmdBufBindRenderTarget(cmd->cmd_buf, nullptr, view);
+	// A depth-only pass has zero colour targets; a null colour view is rejected outright.
+	dkCmdBufBindRenderTargets(cmd->cmd_buf, nullptr, 0, view);
 	dkCmdBufClearDepthStencil(cmd->cmd_buf, true, p_depth, 0xff, p_stencil);
 }
 
@@ -1956,13 +1957,6 @@ void RenderingDeviceDriverDeko3D::command_copy_buffer_to_texture(CommandBufferID
 
 	for (uint32_t region_index = 0; region_index < p_regions.size(); region_index++) {
 		const BufferTextureCopyRegion &region = p_regions[region_index];
-		if (texture->type == TEXTURE_TYPE_3D) {
-			// The 2D copy engine cannot write 3D images (there is no per-slice view it would accept),
-			// and issuing the copy anyway faults the queue. 3D uploads need a compute pass; until that
-			// exists they are skipped so start-up doesn't kill the GPU.
-			WARN_PRINT_ONCE("Switch: skipping 3D texture uploads (needs a compute copy path).");
-			return;
-		}
 
 
 		DkCopyBuf copy;
@@ -2003,6 +1997,7 @@ void RenderingDeviceDriverDeko3D::command_copy_buffer_to_texture(CommandBufferID
 		_record_op(cmd, vformat("copy_buffer_to_image %s %dx%d mip%d layer%d bufoff%d row%d", FORMAT_NAMES[texture->format], rect.width, rect.height, (int)region.texture_subresource.mipmap, (int)region.texture_subresource.layer, (int)region.buffer_offset, copy.rowLength));
 
 		dkCmdBufCopyBufferToImage(cmd->cmd_buf, &copy, view, &rect, 0);
+
 		// deko3d only invalidates the image cache at flush boundaries, so a texture uploaded and sampled
 		// within the same batch would read stale memory: make the copy visible to the texture unit here.
 		dkCmdBufBarrier(cmd->cmd_buf, DkBarrier_Full,
@@ -2022,13 +2017,6 @@ void RenderingDeviceDriverDeko3D::command_copy_texture_to_buffer(CommandBufferID
 
 	for (uint32_t region_index = 0; region_index < p_regions.size(); region_index++) {
 		const BufferTextureCopyRegion &region = p_regions[region_index];
-		if (texture->type == TEXTURE_TYPE_3D) {
-			// The 2D copy engine cannot write 3D images (there is no per-slice view it would accept),
-			// and issuing the copy anyway faults the queue. 3D uploads need a compute pass; until that
-			// exists they are skipped so start-up doesn't kill the GPU.
-			WARN_PRINT_ONCE("Switch: skipping 3D texture uploads (needs a compute copy path).");
-			return;
-		}
 
 
 		DkCopyBuf copy;
@@ -2136,23 +2124,21 @@ void RenderingDeviceDriverDeko3D::command_begin_render_pass(CommandBufferID p_cm
 		return;
 	}
 
-	DkImageView *color_view = nullptr;
+	// Attachments are listed in render pass order, so the pass decides which are colour targets.
+	DkImageView *color_views[8] = {};
+	uint32_t color_count = 0;
 	DkImageView *depth_view = nullptr;
-	uint32_t color_index = 0;
-	for (const TextureID &attachment : framebuffer->attachments) {
-		TextureInfo *texture = texture_get(attachment);
+	for (uint32_t i = 0; i < framebuffer->attachments.size() && i < render_pass->attachments.size(); i++) {
+		TextureInfo *texture = texture_get(framebuffer->attachments[i]);
 		ERR_CONTINUE(texture == nullptr);
-		const bool is_depth = color_index < render_pass->attachments.size() && render_pass->attachments[color_index].is_depth;
-		if (is_depth) {
+		if (render_pass->attachments[i].is_depth) {
 			depth_view = texture->view_get(0, 0);
-		} else {
-			if (color_view == nullptr) {
-				color_view = texture->view_get(0, 0);
-			}
-			color_index++;
+		} else if (color_count < 8) {
+			color_views[color_count++] = texture->view_get(0, 0);
 		}
 	}
-	dkCmdBufBindRenderTarget(cmd->cmd_buf, color_view, depth_view);
+	// A depth-only pass (shadow maps) has zero colour targets; deko3d rejects a null colour view.
+	dkCmdBufBindRenderTargets(cmd->cmd_buf, color_count > 0 ? color_views : nullptr, color_count, depth_view);
 
 	for (uint32_t i = 0; i < render_pass->attachments.size(); i++) {
 		const RenderPassInfo::Attachment &attachment = render_pass->attachments[i];
