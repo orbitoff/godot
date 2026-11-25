@@ -135,10 +135,18 @@ def merge_samplers(source):
     Returns the rewritten source and the `texture -> sampler` pairs, which the driver needs in order to
     bind a sampler at the same slot as the texture that uses it.
     """
-    source = _merge_in_functions(source)
-
     sampler_names = re.findall(r"uniform\s+sampler\s+(\w+)", source)
     pairs = {}
+
+    # `merge` below drops the sampler argument when it rewrites the constructors, so the pairs have to be
+    # recorded from the original source.
+    for match in _COMBINED_CTOR_CALL.finditer(source):
+        texture = match.group(2).split("[")[0].strip()
+        sampler = match.group(3).strip()
+        if sampler in sampler_names:
+            pairs[texture] = sampler
+
+    source = _merge_in_functions(source)
     combined_types = {}
 
     def collapse(match):
@@ -265,6 +273,15 @@ def flatten(source, stage):
         source,
     )
 
+    # Standalone sampler objects disappear during merging, so their bindings are recorded first: a
+    # texture that uses one needs a sampler at its own slot.
+    sampler_declarations = {}
+    for match in re.finditer(r"layout\s*\(([^)]*)\)\s*(?:uniform\s+)?sampler\s+(\w+)", source):
+        set_match = _SET_BINDING.search(match.group(1))
+        binding = re.search(r"\bbinding\s*=\s*(\d+)", match.group(1))
+        if binding:
+            sampler_declarations[match.group(2)] = (set_match.group(1) if set_match else "0", int(binding.group(1)))
+
     source, sampler_pairs = merge_samplers(source)
 
     # `[[dont_unroll]]`-style attributes come from the control flow extension stripped above.
@@ -274,11 +291,35 @@ def flatten(source, stage):
     # too). They are constants, so the declaration collapses to a plain one.
     source = re.sub(r"layout\s*\([^)]*\)\s*(int|uint)\s+(\w+)\s*;", r"const \g<1> \g<2> = 0;", source)
 
+    # `set=` is often a macro (`MATERIAL_UNIFORM_SET`); the values come from the source's own defines.
+    set_defines = {m.group(1): int(m.group(2)) for m in re.finditer(r"#define\s+(\w+)\s+(\d+)\s*$", source, flags=re.MULTILINE)}
+
+    def resolve_set(token):
+        if token.isdigit():
+            return int(token)
+        if token in set_defines:
+            return set_defines[token]
+        raise RuntimeError("%s: cannot resolve uniform set '%s' to an index" % (stage, token))
+
+    _push_blocks = []
     slots = {key: 0 for key in SLOT_LIMITS}
     # The same (set, binding) can be declared more than once under different `#if` branches; it must
     # resolve to the same slot every time.
     assigned = {}
+    # Declared name -> (set, binding), used to resolve which sampler belongs at which texture slot.
+    declared = {}
     binding_map = {"pairs": sampler_pairs}
+    # Push-constant blocks keep their std430 packing, which a uniform block cannot express, so they become
+    # read-only storage blocks at a fixed slot. Done before the general rewrite so the `uniform` keyword is
+    # consumed with the layout.
+    binding_map["push_constant"] = PUSH_CONSTANT_SLOT
+    source = re.sub(
+        r"layout\s*\(\s*push_constant[^)]*\)\s*uniform\s+",
+        "layout(binding = %d, std430) readonly buffer " % PUSH_CONSTANT_SLOT,
+        source,
+    )
+
+
 
     def replace_layout(match):
         qualifier = match.group(1)
@@ -290,27 +331,22 @@ def flatten(source, stage):
         tail = source[match.end() : match.end() + 200]
         declaration = tail.split(";", 1)[0]
 
-        if "push_constant" in qualifier:
-            slot = PUSH_CONSTANT_SLOT
-            binding_map["push_constant"] = slot
-            # Push constants are std430 in Vulkan, but a uniform block must be std140.
-            others = [
-                part.strip()
-                for part in qualifier.split(",")
-                if part.strip() and part.strip() != "push_constant" and not part.strip().startswith("std")
-            ]
-            others.insert(0, "std140")
-            return "layout(%s)" % ", ".join(["binding = %d" % slot] + others)
+        if "std430" in qualifier and "buffer" in declaration and _SET_BINDING.search(qualifier) is None:
+            # Already a std430 storage block (a converted push-constant block): leave its binding.
+            return "layout(%s)" % qualifier
 
         set_match = _SET_BINDING.search(qualifier)
         resource = _classify(declaration)
-        if set_match is None or resource is None:
+        binding = re.search(r"\bbinding\s*=\s*(\d+)", qualifier)
+        # Blit and a few internal shaders declare a binding without a set, which means set 0.
+        set_token = set_match.group(1) if set_match else ("0" if binding else None)
+        if set_token is None or resource is None:
             return "layout(%s)" % qualifier
 
-        binding = re.search(r"\bbinding\s*=\s*(\d+)", qualifier)
         binding_value = int(binding.group(1)) if binding else 0
 
-        key = (resource, set_match.group(1), binding_value)
+        set_index = resolve_set(set_token)
+        key = (resource, set_index, binding_value)
         if key not in assigned:
             if slots[resource] >= SLOT_LIMITS[resource]:
                 raise RuntimeError(
@@ -320,7 +356,12 @@ def flatten(source, stage):
             slots[resource] += 1
         slot = assigned[key]
 
-        binding_map["%s:%d" % (set_match.group(1), binding_value)] = slot
+        # The declared name is the last identifier, before any array suffix.
+        words = declaration.split("[")[0].split()
+        if words and words[-1].isidentifier():
+            declared[words[-1]] = (set_index, binding_value)
+
+        binding_map["%d:%d" % (set_index, binding_value)] = slot
         if slot not in binding_map.setdefault(resource, []):
             binding_map[resource].append(slot)
 
@@ -334,6 +375,25 @@ def flatten(source, stage):
         return "layout(%s)" % ", ".join(["binding = %d" % slot] + others)
 
     source = _LAYOUT_BINDING.sub(replace_layout, source)
+
+    # The driver can only see bindings, so the `texture -> sampler` names are resolved to the bindings
+    # they were declared with. A texture whose sampler cannot be resolved keeps no pair and is sampled
+    # through whatever is bound at its own slot.
+    pair_bindings = []
+    for texture_name, sampler_name in sampler_pairs.items():
+        texture_binding = declared.get(texture_name)
+        sampler_set = sampler_declarations.get(sampler_name)
+        if texture_binding is None or sampler_set is None:
+            continue
+        pair_bindings.append(
+            {
+                "texture_set": texture_binding[0],
+                "texture_binding": texture_binding[1],
+                "sampler_set": resolve_set(sampler_set[0]),
+                "sampler_binding": sampler_set[1],
+            }
+        )
+    binding_map["pairs"] = pair_bindings
     return source, binding_map
 
 
@@ -357,6 +417,10 @@ def dksh_header(data):
 def bake_stage(source, stage, uam_path, extra_args=()):
     """Compiles one stage and returns (dksh bytes, binding map)."""
     glsl, binding_map = flatten(source, stage)
+    if os.environ.get("DKSH_DUMP_GLSL"):
+        path = os.path.join(os.environ["DKSH_DUMP_GLSL"], "flat_%s_%d.glsl" % (stage, abs(hash(source)) % 100000))
+        with open(path, "w") as f:
+            f.write(glsl)
 
     with tempfile.TemporaryDirectory() as tmp:
         glsl_path = os.path.join(tmp, "stage.glsl")
@@ -398,6 +462,9 @@ def bake_manifest(manifest_path):
             continue
         with open(entry["out"], "wb") as f:
             f.write(data)
+        _, binding_map = flatten(source, entry["stage"])
+        with open(entry["out"] + ".map.json", "w") as f:
+            json.dump(binding_map, f)
     return failures
 
 

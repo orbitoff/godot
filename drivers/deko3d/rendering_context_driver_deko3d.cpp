@@ -79,6 +79,9 @@ Error RenderingContextDriverDeko3D::initialize() {
 	DkQueueMaker queue_maker;
 	dkQueueMakerDefaults(&queue_maker, device);
 	queue_maker.flags = DkQueueFlags_Graphics | DkQueueFlags_Compute | DkQueueFlags_MediumPrio;
+	// deko3d defaults to 1 KB of scratch per warp; a shader that needs more than the queue provides hangs
+	// the GPU with a timeout instead of failing, so the whole 64 KB the hardware allows is reserved.
+	queue_maker.perWarpScratchMemorySize = 64 * 1024;
 	queue = dkQueueCreate(&queue_maker);
 	if (queue == nullptr) {
 		ERR_FAIL_V_MSG(ERR_CANT_CREATE, "Switch: failed to create the deko3d queue.");

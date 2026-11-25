@@ -46,12 +46,42 @@ public:
 	// Marks a stage payload as a deko3d shader binary.
 	static constexpr uint32_t DKSH_MAGIC = 0x48534B44; // "DKSH"
 
+	// deko3d has no descriptor sets: the baker flattens `layout(set, binding)` into one slot space per
+	// resource class, and the driver must bind to those same slots.
+	struct SlotBinding {
+		uint32_t set = 0;
+		uint32_t binding = 0;
+		uint32_t slot = 0;
+	};
+
+	// A texture declared as a combined sampler: the sampler goes into the texture's own slot.
+	struct SamplerPair {
+		uint32_t texture_set = 0;
+		uint32_t texture_binding = 0;
+		uint32_t sampler_set = 0;
+		uint32_t sampler_binding = 0;
+	};
+
+	struct BindingLayout {
+		LocalVector<SlotBinding> slots;
+		LocalVector<SamplerPair> pairs;
+
+		bool find_slot(uint32_t p_set, uint32_t p_binding, uint32_t &r_slot) const;
+	};
+
+	BindingLayout binding_layout;
+
 protected:
+	virtual uint32_t _to_bytes_footer_extra_data(uint8_t *p_bytes) const override;
+	virtual uint32_t _from_bytes_footer_extra_data(const uint8_t *p_bytes) override;
+
 	virtual uint32_t _format() const override;
 	virtual uint32_t _format_version() const override;
 	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override;
 	virtual bool _bakes_from_source() const override { return true; }
 	virtual bool _set_code_from_source(const String &p_shader_name, const Vector<String> &p_stage_sources) override;
+
+	void _read_binding_layout(const String &p_path);
 };
 
 class RenderingShaderContainerFormatDeko3D : public RenderingShaderContainerFormat {

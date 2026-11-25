@@ -199,6 +199,12 @@ void *switch_glue_get_default_window(void) {
 	return (void *)nwindowGetDefault();
 }
 
+void switch_glue_window_flip_vertical(void *p_window) {
+	if (p_window != NULL) {
+		nwindowSetTransform((NWindow *)p_window, HAL_TRANSFORM_FLIP_V);
+	}
+}
+
 void switch_glue_window_set_dimensions(void *p_window, uint32_t p_width, uint32_t p_height) {
 	if (p_window != NULL) {
 		nwindowSetDimensions((NWindow *)p_window, p_width, p_height);
@@ -217,6 +223,15 @@ void switch_glue_window_get_dimensions(void *p_window, uint32_t *r_width, uint32
 	if (r_height != NULL) {
 		*r_height = height;
 	}
+}
+
+uint32_t switch_glue_window_acquire_image(void *p_window, int32_t *r_slot) {
+	if (p_window == NULL || r_slot == NULL) {
+		return 1;
+	}
+	*r_slot = -1;
+	// A null fence makes libnx wait for the compositor before returning the image.
+	return nwindowDequeueBuffer((NWindow *)p_window, r_slot, NULL);
 }
 
 int32_t switch_glue_is_directory(const char *p_path) {

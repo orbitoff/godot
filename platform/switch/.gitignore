@@ -1,0 +1,7 @@
+# Generated on every build by platform_switch_builders.py.
+switch_build_stamp.h
+
+# Machine-specific debug scaffolding: the deploy scripts, the smoke project, probe sources.
+debug_tools/
+
+__pycache__/

@@ -1295,10 +1295,10 @@ This one cost the most time, so it is worth recording precisely.
 state, reported later as `dkFenceWait: Queue entered error state … GPU timeout`, after which all GPU work
 was dropped. Nothing in the message named the offending command.
 
-**Cause**: `DkCopyBuf.rowLength` is in texels, and the copy engine rejects a narrow source pitch. A 4-texel
-RGBA8 row (16 bytes) faults the queue; 16 texels (64 bytes) copies correctly. The engine derived the pitch
-from `API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP`, which was 16 bytes, so every start-up upload was rejected.
-The trait is now 64.
+**Cause**: `DkCopyBuf.rowLength` is a **byte pitch**, passed directly to the copy engine's `PitchIn`.
+The copy engine rejects a narrow source pitch: a 4-byte row faults, while 16 bytes copies correctly. The
+engine's staging pitch is now stepped to 64 bytes. The driver originally divided that byte pitch by the
+pixel size again; the final fix forwards `region.row_pitch` unchanged and supplies the region height.
 
 **How it was found**: a driver-side self-test (`--switch-copy-selftest`) that built an image, a buffer and a
 command list by hand and ran each variant on its own queue — a faulted queue stays faulted, so variants must
@@ -1317,3 +1317,117 @@ with its own queues is far cheaper than bisecting through the renderer's bring-u
 Still outstanding after this fix: `dkSwapchainCreate: initialization failure` on resize, 3D texture uploads
 (the 2D engine cannot write 3D images; they need a compute copy), and four unbaked `SceneForwardMobile`
 variants (shadow-sampler typing in the GLSL rewriter).
+
+## 21. P4b: descriptor sets, and the cost of uninitialised state
+
+P4b landed: the baker emits a flat `(set, binding) -> slot` map and `texture -> sampler`
+pairs, the container serialises them in its footer, and the driver writes
+`DkImageDescriptor`/`DkSamplerDescriptor` arrays and binds UBO/SSBO at the flat slots.
+Draws are issued and frames loop (hundreds of frames, ~600 draws each).
+
+Getting a frame to contain pixels took far longer than the feature, and every failure was
+a *single missing field or flag* rather than a design problem. In the order they were
+found:
+
+| # | Bug | Symptom |
+|---|---|---|
+| 1 | `shader_create_from_container` never copied `binding_layout` out of the container | every flat-slot lookup failed; no texture or sampler ever bound |
+| 2 | `UNIFORM_TYPE_SAMPLER_WITH_TEXTURE` fell through `default:` | the composite's only texture never got a descriptor |
+| 3 | `UNIFORM_BUFFER_DYNAMIC`/`STORAGE_BUFFER_DYNAMIC` never bound | dynamic UBOs silently did nothing |
+| 4 | vertex/index/copy paths ignored the dynamic ring slice | draws read an unwritten slice of a per-frame ring |
+| 5 | `command_bind_push_constants` was a stub | vertex-less full-screen quads had no transform |
+| 6 | the baker rewrote `layout(push_constant, std430)` to `std140` | every member after the first `vec2` moved |
+| 7 | `DkVtxAttribState state;` left reserved bit 5 uninitialised | GPU method error at `VertexAttribState` (`0x458`) |
+| 8 | uniform buffers bound at 16-byte alignment | `checkBuffers` rejects; needs `DK_UNIFORM_BUF_ALIGNMENT` (256) |
+| 9 | attributes appended in list order, not at their `location` | `canvas.glsl` declares 0, 3, 4, 6, 7, 10, 11 sparsely |
+| 10 | `VertexAttributeBindingsMap::frequency` ignored (`divisor` always 0) | instanced `InstanceData` fetched as per-vertex |
+| 11 | sub-mip uploads honoured the engine's `rowLength` | deko3d hangs the queue (§20's rule again) |
+| 12 | `R32G32B32A32_UINT`/`SINT` and the 32- and 16-bit integer vertex formats unmapped | `uvec4` attributes fell to `default:` as Float |
+| 13 | `nwindowSetTransform(FLIP_V)` | mirrored every frame; the renderer's orientation was already correct |
+| 14 | texture memory lacked `DkMemBlockFlags_CpuUncached` | the copy engine could write and read the image, the texture unit sampled black |
+| 15 | descriptor arrays were bound without `dkCmdBufBindTextures` resource handles | every shader sampled transparent black despite valid descriptors; adding `dkMakeTextureHandle(slot, slot)` made the canvas rectangle visible |
+| 16 | both deko3d acquire entry points dequeue without waiting for buffer availability | `failed to dequeue buffer` once rendering outruns the compositor; use libnx's blocking acquire (`nwindowDequeueBuffer` with a null fence) |
+| 17 | texture uploads divided Godot's byte pitch by bytes-per-pixel | `ColorRect` sampled row-pattern garbage; `rowLength` is bytes and now receives `region.row_pitch` unchanged |
+| 18 | global `DkBlitFlag_FlipY` on uploads | fixed the splash but corrupted the white texture and inverted canvas textures; only the splash blit's source rectangle is flipped |
+| 19 | one mutable descriptor table and push-constant slot per command buffer | a later draw replaced an earlier draw's resources before the GPU ran; tables/constants are now versioned per draw |
+
+### Rules that cost the most time
+
+- **Zero-initialise every deko3d state struct.** Several carry reserved bits that the GPU
+  validates (`DkVtxAttribState` bit 5). `DkVtxAttribState state = {};` is not optional.
+- **deko3d reports argument errors as queue-wide failures**, never at the call site: a
+  `GPU timeout` at a later barrier, or a `GPU method error (irq 0x00100000)` with
+  `[subchannel:method] = value`. Decoding that pair (`engine_3d.def`) names the call.
+- **A `switch` on an engine enum must warn in `default:`.** Three of the fourteen bugs were
+  silent fallthroughs (`SAMPLER_WITH_TEXTURE`, the integer vertex formats, and the
+  dynamic buffer types).
+- **`WARN_PRINT_ONCE` hides a class of failures behind one line.** It cost several rounds.
+- **Instruments must be verified before their result is trusted**: a print placed before its
+  fields were assigned, a budget exhausted early, a readback into uninitialised memory
+  (which happily reported shader text as image contents), a `vformat` `%p` that silently
+  errored, and a probe drawn *over* the content it was meant to observe. Four rounds were
+  lost to these.
+- **`vformat` has no `%p`** — use `%x` with an integer cast.
+
+### Where it stands
+
+Working and verified on hardware: device/queue, buffers (including the dynamic ring),
+textures, samplers, descriptor sets with the flat slot map, push constants as std430
+storage blocks, instanced vertex attributes at their `location`, render passes, viewport,
+scissor, blend and colour-write state, shader baking end to end, presentation with the
+correct orientation, and the boot logo plus the clear colour. A `ColorRect` now reaches the screen
+through the engine's real canvas shader; the missing resource-handle bind was bug 15. Blocking native
+acquire also fixed the compositor starvation: sustained presentation and Plus-to-quit are verified.
+The smoke project's red `ColorRect` is solid, and its default-white texture reads back as sixteen
+`ffffffff` texels. Its asymmetric texture has the correct orientation (red/green above blue/yellow),
+and the boot splash is upright. Canvas correctness for these paths is verified. The latest run presented
+800 frames, reached frame 900, and exited through Plus with code 0.
+
+Still broken:
+
+1. **~40 shader variants are missing from the `.pck`** (`variant_stages.is_empty()` at
+   runtime), so some passes draw nothing. Whole passes are skipped by `ShaderRD`'s gap
+   tolerance.
+2. **3D texture uploads are skipped** (need a compute copy path).
+3. **The debug prints must come out** once the remaining renderer work is done.
+   They found bugs 1–19 but are scaffolding, not product.
+
+### Reference port
+
+`/c/Development/godot/godot-platform-switch` (MIT, Godot 4.7.2) reaches the GPU through
+Mesa NVK, so its rendering is not applicable. Its `platform-overlay/` is directly useful
+for the parts we have not written: `audio_driver_switch.cpp` (293 lines, a complete
+`audren` AudioDriver with an `audout` fallback), `joypad_switch.cpp` (`hid` + the Godot
+`JoyButton` map), and touch/swkbd handling in `display_server_switch.cpp`. P7 should port
+those rather than write them from scratch.
+
+## 22. `platform/switch/debug_tools/`
+
+Everything needed to *test* the port lives in one gitignored folder beside the code, so the
+branch tracks the port alone while the workflow travels with the checkout.
+
+```
+deploy.sh        build the Switch template and push the artifacts over FTP
+push_sd.sh       upload files to the device, verifying the size afterwards
+pull_logs.sh     fetch the device's logs/ back to bin/swlogs/
+smoke/           a minimal Godot project to validate the renderer by hand
+probe/           GLSL used by the (now removed) canvas diagnostic probes
+shader_spike.py  the P1.5 shader-feasibility spike
+spv2glsl.cpp     ditto
+```
+
+Machine-specific settings are the defaults at the top of the scripts: `SWITCH_FTP`
+(the device's `ftpd` address), `SWITCH_DIR` (the game folder), and `GODOT_REPO`. Run
+`ftpd.nro` on the Switch first.
+
+Typical loop:
+
+    bash platform/switch/debug_tools/deploy.sh --with-pck   # build + push
+    # launch from hbmenu
+    bash platform/switch/debug_tools/pull_logs.sh           # read bin/swlogs/godot.log
+
+`smoke/README.md` documents exporting the test project; the short version is that the
+export **must** run with `--rendering-method mobile`, because the baker bakes whatever the
+*editor's* renderer instantiates and `forward_plus` silently produces the wrong shader set.
+It also needs `python` on PATH — without it the baker does not run and the `.pck` comes out
+a few KB instead of four megabytes.

@@ -219,6 +219,7 @@ void OS_Switch::run() {
 	}
 
 	main_loop->finalize();
+	print_line("Switch: main loop finalized.");
 }
 
 String OS_Switch::get_name() const {

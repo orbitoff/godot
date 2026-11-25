@@ -30,12 +30,10 @@
 
 #include "rendering_shader_container_deko3d.h"
 
-#ifdef TOOLS_ENABLED
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/json.h"
 #include "core/os/os.h"
-#endif
 
 const uint32_t RenderingShaderContainerDeko3D::FORMAT_VERSION = 1;
 
@@ -65,6 +63,7 @@ bool RenderingShaderContainerDeko3D::_set_code_from_source(const String &p_shade
 #ifndef TOOLS_ENABLED
 	ERR_FAIL_V_MSG(false, "Switch: deko3d shaders must be baked at export time.");
 #else
+
 	const String tool_path = OS::get_singleton()->get_environment("GODOT_SWITCH_BAKE_TOOL");
 	ERR_FAIL_COND_V_MSG(tool_path.is_empty(), false,
 			"Switch: set GODOT_SWITCH_BAKE_TOOL to platform/switch/tools/dksh_bake.py to bake deko3d shaders.");
@@ -156,6 +155,8 @@ bool RenderingShaderContainerDeko3D::_set_code_from_source(const String &p_shade
 		ERR_FAIL_COND_V_MSG(bytes.size() < 8 || memcmp(bytes.ptr(), &DKSH_MAGIC, 4) != 0, false,
 				vformat("Switch: baked stage for '%s' is not a deko3d shader.", p_shader_name));
 
+		_read_binding_layout(output_paths[i] + ".map.json");
+
 		bool stored = false;
 		for (Shader &shader : shaders) {
 			if (shader.shader_stage != baked_stages[i] || !shader.code_compressed_bytes.is_empty()) {
@@ -176,8 +177,128 @@ bool RenderingShaderContainerDeko3D::_set_code_from_source(const String &p_shade
 		}
 	}
 
+	{
+		String ids;
+		for (const Shader &shader : shaders) {
+			ids += vformat("%d(%d) ", (int)shader.shader_stage, (int)(shader.code_compressed_bytes.is_empty() ? 0 : shader.code_compressed_bytes.size()));
+		}
+		String srcs;
+		for (int i = 0; i < p_stage_sources.size(); i++) {
+			srcs += itos(p_stage_sources[i].length()) + " ";
+		}
+		const bool uses_attribs = p_stage_sources.size() > 0 && p_stage_sources[0].contains("#define USE_ATTRIBUTES");
+		print_line(vformat("Switch bake: '%s' attribs=%d stages=[%s]", p_shader_name, (int)uses_attribs, ids.strip_edges()));
+	}
 	return true;
 #endif
+}
+
+bool RenderingShaderContainerDeko3D::BindingLayout::find_slot(uint32_t p_set, uint32_t p_binding, uint32_t &r_slot) const {
+	for (const SlotBinding &binding : slots) {
+		if (binding.set == p_set && binding.binding == p_binding) {
+			r_slot = binding.slot;
+			return true;
+		}
+	}
+	return false;
+}
+
+void RenderingShaderContainerDeko3D::_read_binding_layout(const String &p_path) {
+	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
+	if (file.is_null()) {
+		ERR_PRINT(vformat("Switch: the shader baker left no binding map at '%s'.", p_path));
+		return;
+	}
+
+	const Variant parsed = JSON::parse_string(file->get_as_text());
+	ERR_FAIL_COND_MSG(parsed.get_type() != Variant::DICTIONARY, vformat("Switch: unreadable binding map at '%s'.", p_path));
+	const Dictionary map = parsed;
+
+	for (const KeyValue<Variant, Variant> &entry : map) {
+		// "<set>:<binding>" -> flat slot; the other keys carry the sampler pairs.
+		const String key = entry.key;
+		const int colon = key.find(":");
+		if (colon <= 0) {
+			continue;
+		}
+		SlotBinding binding;
+		binding.set = key.substr(0, colon).to_int();
+		binding.binding = key.substr(colon + 1).to_int();
+		binding.slot = entry.value;
+
+		bool known = false;
+		for (const SlotBinding &existing : binding_layout.slots) {
+			if (existing.set == binding.set && existing.binding == binding.binding) {
+				ERR_CONTINUE_MSG(existing.slot != binding.slot,
+						vformat("Switch: binding (set %d, binding %d) maps to slots %d and %d.", binding.set, binding.binding, existing.slot, binding.slot));
+				known = true;
+				break;
+			}
+		}
+		if (!known) {
+			binding_layout.slots.push_back(binding);
+		}
+	}
+
+	const Array pairs = map.get("pairs", Array());
+	for (uint32_t i = 0; i < pairs.size(); i++) {
+		const Dictionary pair = pairs[i];
+		SamplerPair entry;
+		entry.texture_set = pair.get("texture_set", 0);
+		entry.texture_binding = pair.get("texture_binding", 0);
+		entry.sampler_set = pair.get("sampler_set", 0);
+		entry.sampler_binding = pair.get("sampler_binding", 0);
+		binding_layout.pairs.push_back(entry);
+	}
+}
+
+uint32_t RenderingShaderContainerDeko3D::_to_bytes_footer_extra_data(uint8_t *p_bytes) const {
+	// Layout: uint32 slot_count, uint32 pair_count, then the entries.
+	const uint32_t total = 2 * sizeof(uint32_t) +
+			(uint32_t)binding_layout.slots.size() * sizeof(SlotBinding) +
+			(uint32_t)binding_layout.pairs.size() * sizeof(SamplerPair);
+	if (p_bytes == nullptr) {
+		return total;
+	}
+
+	uint8_t *cursor = p_bytes;
+	const uint32_t slot_count = (uint32_t)binding_layout.slots.size();
+	const uint32_t pair_count = (uint32_t)binding_layout.pairs.size();
+	memcpy(cursor, &slot_count, sizeof(uint32_t));
+	cursor += sizeof(uint32_t);
+	memcpy(cursor, &pair_count, sizeof(uint32_t));
+	cursor += sizeof(uint32_t);
+	for (const SlotBinding &binding : binding_layout.slots) {
+		memcpy(cursor, &binding, sizeof(SlotBinding));
+		cursor += sizeof(SlotBinding);
+	}
+	for (const SamplerPair &pair : binding_layout.pairs) {
+		memcpy(cursor, &pair, sizeof(SamplerPair));
+		cursor += sizeof(SamplerPair);
+	}
+	return total;
+}
+
+uint32_t RenderingShaderContainerDeko3D::_from_bytes_footer_extra_data(const uint8_t *p_bytes) {
+	const uint8_t *cursor = p_bytes;
+	uint32_t slot_count = 0;
+	uint32_t pair_count = 0;
+	memcpy(&slot_count, cursor, sizeof(uint32_t));
+	cursor += sizeof(uint32_t);
+	memcpy(&pair_count, cursor, sizeof(uint32_t));
+	cursor += sizeof(uint32_t);
+
+	binding_layout.slots.resize(slot_count);
+	binding_layout.pairs.resize(pair_count);
+	for (uint32_t i = 0; i < slot_count; i++) {
+		memcpy(&binding_layout.slots[i], cursor, sizeof(SlotBinding));
+		cursor += sizeof(SlotBinding);
+	}
+	for (uint32_t i = 0; i < pair_count; i++) {
+		memcpy(&binding_layout.pairs[i], cursor, sizeof(SamplerPair));
+		cursor += sizeof(SamplerPair);
+	}
+	return 2 * sizeof(uint32_t) + slot_count * sizeof(SlotBinding) + pair_count * sizeof(SamplerPair);
 }
 
 Ref<RenderingShaderContainer> RenderingShaderContainerFormatDeko3D::create_container() const {

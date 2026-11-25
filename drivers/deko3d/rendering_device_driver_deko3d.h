@@ -72,6 +72,7 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		// `p_force_2d` is used when binding a single face/layer as a render target: deko3d wants a 2D view
 		// there, while sampling a cubemap needs the cubemap view.
 		DkImageView *view_get(uint32_t p_mipmap, uint32_t p_layer, bool p_force_2d = false);
+		DkImageView *view_get_all_layers(uint32_t p_mipmap);
 	};
 
 	struct SamplerInfo {
@@ -90,11 +91,14 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 			DkShader shader = {};
 			DkStage dk_stage = DkStage_Vertex;
 			bool valid = false;
+			uint32_t code_size = 0;
 		};
 		Stage stages[5];
 		uint32_t stage_mask = 0;
 		uint32_t push_constant_size = 0;
 		ShaderReflection reflection;
+		// Flattened `layout(set, binding) -> slot` map produced by the shader baker.
+		RenderingShaderContainerDeko3D::BindingLayout binding_layout;
 	};
 
 	struct RenderPassInfo {
@@ -120,7 +124,7 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		// dkSwapchainCreate fails with "initialization failure" on a mismatch.
 		static constexpr uint32_t IMAGE_COUNT = 2;
 		DkImageLayout image_layout = {};
-		DkMemBlock image_memory = nullptr;
+		DkMemBlock image_memory[IMAGE_COUNT] = {};
 		DkImage images[IMAGE_COUNT] = {};
 		DkImageView image_views[IMAGE_COUNT] = {};
 		DkSwapchain swapchain = nullptr;
@@ -131,6 +135,8 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		static constexpr uint32_t MAX_PENDING = 4;
 		uint32_t pending_slots[MAX_PENDING] = {};
 		uint32_t pending_count = 0;
+		uint32_t presented_count = 0;
+		uint32_t acquired_count = 0;
 		RenderPassID render_pass;
 		FramebufferID framebuffers[IMAGE_COUNT];
 	};
@@ -152,10 +158,14 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		DkRasterizerState rasterizer_state = {};
 		DkMultisampleState multisample_state = {};
 		DkColorState color_state = {};
+		DkColorWriteState color_write_state = {};
 		DkDepthStencilState depth_stencil_state = {};
 		LocalVector<DkBlendState> blend_states;
 		uint32_t attachment_count = 0;
 		bool is_compute = false;
+		// False when the shader container had no code for this pipeline's stages, which happens for a
+		// variant the export did not bake: drawing with it faults the GPU, so the draw is skipped.
+		bool has_shaders = false;
 	};
 
 	struct UniformSetInfo {
@@ -167,7 +177,18 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		uint8_t *cpu_addr = nullptr;
 		uint32_t descriptor_count = 0;
 		LocalVector<BoundUniform> uniforms;
+		// Slots this set actually fills, so binding it copies only those and leaves the rest of the
+		// command buffer's descriptor arrays intact.
+		LocalVector<uint32_t> image_slots;
+		LocalVector<uint32_t> sampler_slots;
 	};
+
+	// deko3d binds one image and one sampler descriptor array per command buffer, shared by every stage,
+	// so a set's descriptors are copied into the command buffer's own array when it is bound.
+	static constexpr uint32_t MAX_TEXTURE_SLOTS = 32;
+	static constexpr uint32_t MAX_SAMPLER_SLOTS = 32;
+	static constexpr uint32_t DESCRIPTOR_SIZE = 0x20; // DK_IMAGE_DESCRIPTOR_ALIGNMENT
+	static constexpr uint32_t DESCRIPTOR_BLOCK_SIZE = (MAX_TEXTURE_SLOTS + MAX_SAMPLER_SLOTS) * DESCRIPTOR_SIZE;
 
 	struct CommandPoolInfo {
 		CommandBufferType type = COMMAND_BUFFER_TYPE_PRIMARY;
@@ -182,6 +203,26 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		bool is_compute = false;
 		FramebufferInfo *current_framebuffer = nullptr;
 		PipelineInfo *current_pipeline = nullptr;
+		// Uniform sets referenced by the next draw. Their descriptors are materialised into a fresh table
+		// at draw time, because Godot may issue consecutive draws without rebinding the pipeline.
+		LocalVector<UniformSetID> descriptor_sets;
+		DkGpuAddr last_vtx_addr = 0;
+		uint32_t texture_mask = 0;
+		uint32_t sampler_mask = 0;
+		// Ring holding this command buffer's push constants, which the baker turns into a std140 UBO at a
+		// fixed slot: each bind bumps along it so one binding does not overwrite another's data.
+		static constexpr uint32_t PUSH_CONSTANT_SLOT = 14;
+		DkMemBlock push_memblock = nullptr;
+		DkGpuAddr push_gpu_addr = 0;
+		uint8_t *push_cpu_addr = nullptr;
+		uint32_t push_offset = 0;
+		uint32_t push_current = 0;
+		bool push_fresh = true;
+		DkMemBlock descriptor_memblock = nullptr;
+		DkGpuAddr descriptor_gpu_addr = 0;
+		uint8_t *descriptor_cpu_addr = nullptr;
+		uint32_t descriptor_offset = 0;
+		bool descriptors_bound = false;
 	};
 
 	struct FenceInfo {
@@ -235,10 +276,35 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 
 	_FORCE_INLINE_ BufferInfo *buffer_get(BufferID p_buffer) { return (BufferInfo *)p_buffer.id; }
 	_FORCE_INLINE_ TextureInfo *texture_get(TextureID p_texture) { return (TextureInfo *)p_texture.id; }
+	_FORCE_INLINE_ SamplerInfo *sampler_get(SamplerID p_sampler) { return (SamplerInfo *)p_sampler.id; }
 	_FORCE_INLINE_ CommandBufferInfo *cmd_buf_get(CommandBufferID p_cmd_buffer) { return (CommandBufferInfo *)p_cmd_buffer.id; }
 
 	// Allocates a memblock whose contents are visible to both CPU and GPU.
 	DkMemBlock _mem_block_create(uint32_t p_size, uint32_t p_flags);
+	// A memblock cannot be destroyed while queued commands may still read it, so destruction waits
+	// until the queue has moved on: freeing a staging buffer right after recording a copy from it
+	// otherwise hands the GPU unmapped memory, which it reports as a queue-wide timeout.
+	struct DeferredFree {
+		DkMemBlock block = nullptr;
+		uint32_t submit = 0;
+	};
+	LocalVector<DeferredFree> deferred_frees;
+	// Command buffer used only by `--switch-present-magenta`: it clears the swapchain image without
+	// going through the engine's render passes, so presentation can be tested on its own.
+	// Fence of the last submission, waited on before the next image is acquired: with only two swapchain
+	// images, running ahead of the GPU jams the pool and dequeue starts failing.
+	DkFence last_submit_fence = {};
+	bool has_submit_fence = false;
+	// Sampler given to a texture whose own sampler did not resolve; Godot's canvas sets include comparison
+	// samplers, and sampling a colour texture with one returns zero everywhere.
+	DkSampler default_sampler = {};
+	bool default_sampler_ready = false;
+	void _defer_mem_block_free(DkMemBlock p_block);
+	void _set_viewport_scissor(CommandBufferInfo *p_cmd, const Rect2i &p_rect, uint32_t p_width, uint32_t p_height);
+	void _release_deferred_frees();
+	void _bind_descriptor_arrays(CommandBufferInfo *p_cmd, UniformSetInfo *p_set);
+	void _bind_draw_descriptors(CommandBufferInfo *p_cmd);
+	uint32_t _flat_slot(const ShaderInfo *p_shader, uint32_t p_set, uint32_t p_binding);
 
 	void _texture_free(TextureInfo *p_texture);
 

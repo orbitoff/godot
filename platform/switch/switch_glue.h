@@ -73,7 +73,10 @@ int32_t switch_glue_has_next_load(void);
 // Default window and its dimensions, for the deko3d swapchain.
 void *switch_glue_get_default_window(void);
 void switch_glue_window_set_dimensions(void *p_window, uint32_t p_width, uint32_t p_height);
+void switch_glue_window_flip_vertical(void *p_window);
 void switch_glue_window_get_dimensions(void *p_window, uint32_t *r_width, uint32_t *r_height);
+// Dequeues one swapchain image and waits on its compositor fence. Returns a libnx Result (0 on success).
+uint32_t switch_glue_window_acquire_image(void *p_window, int32_t *r_slot);
 
 int32_t switch_glue_is_directory(const char *p_path);
 int64_t switch_glue_file_size(const char *p_path);
