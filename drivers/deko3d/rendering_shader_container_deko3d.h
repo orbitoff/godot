@@ -56,6 +56,7 @@ protected:
 
 class RenderingShaderContainerFormatDeko3D : public RenderingShaderContainerFormat {
 public:
+	virtual bool bakes_from_source() const override { return true; }
 	virtual Ref<RenderingShaderContainer> create_container() const override;
 	virtual ShaderLanguageVersion get_shader_language_version() const override { return SHADER_LANGUAGE_VULKAN_VERSION_1_0; }
 	virtual ShaderSpirvVersion get_shader_spirv_version(ShaderStage p_stage) const override { return SHADER_SPIRV_VERSION_1_0; }

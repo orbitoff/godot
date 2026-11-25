@@ -9304,6 +9304,10 @@ RenderingDevice *RenderingDevice::create_local_device() {
 	return rd;
 }
 
+bool RenderingDevice::has_framebuffer_fetch() const {
+	return driver->api_trait_get(RDD::API_TRAIT_FRAMEBUFFER_FETCH);
+}
+
 bool RenderingDevice::has_feature(const Features p_feature) const {
 	// Some features can be deduced from the capabilities without querying the driver and looking at the capabilities.
 	switch (p_feature) {

@@ -376,9 +376,14 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 	LocalVector<ShaderGroupItem> group_items;
 	group_items.resize(group_count);
 
+	// A driver whose container bakes from source has no compiler at runtime, so every group and variant
+	// has to be present in the cache: the target's enablement differs from the editor's (which is what
+	// `is_group_enabled()`/`is_variant_enabled()` reflect), and a missing entry can't be filled later.
+	const bool needs_full_coverage = shader_container_format != nullptr && shader_container_format->bakes_from_source();
+
 	RBSet<uint32_t> groups_to_compile;
 	for (int64_t i = 0; i < group_count; i++) {
-		if (!p_shader->is_group_enabled(i)) {
+		if (!needs_full_coverage && !p_shader->is_group_enabled(i)) {
 			continue;
 		}
 
@@ -401,7 +406,7 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 
 	for (int64_t i = 0; i < variant_count; i++) {
 		int group = p_shader->get_variant_to_group(i);
-		if (!p_shader->is_variant_enabled(i) || !groups_to_compile.has(group)) {
+		if ((!needs_full_coverage && !p_shader->is_variant_enabled(i)) || !groups_to_compile.has(group)) {
 			continue;
 		}
 
@@ -439,7 +444,17 @@ void ShaderBakerExportPlugin::_process_work_item(WorkItem p_work_item) {
 				code_compiled = shader_container->set_code_from_source(p_work_item.shader_name, p_work_item.stage_sources);
 			}
 			if (unlikely(!code_compiled)) {
-				ERR_PRINT("Failed to compile code to native for SPIR-V.");
+				// Name the variant and its defines: several variants of the same shader can fail for
+				// different reasons, and without this the export log can't be tied to a cache slot.
+				String defines;
+				for (const String &source : p_work_item.stage_sources) {
+					for (const String &line : source.split("\n")) {
+						if (line.begins_with("#define")) {
+							defines += line.strip_edges() + " ";
+						}
+					}
+				}
+				ERR_PRINT(vformat("Failed to compile '%s' variant %d: %s", p_work_item.shader_name, p_work_item.variant, defines));
 			} else {
 				PackedByteArray shader_bytes = shader_container->to_bytes();
 				{

@@ -30,6 +30,8 @@
 
 #include "rendering_device_driver_deko3d.h"
 
+#include "core/os/os.h"
+
 #include "core/string/print_string.h"
 
 // Command memory fed to a `DkCmdBuf`. Each command buffer owns a block of its own, so recording a
@@ -72,7 +74,7 @@ DkImageView *RenderingDeviceDriverDeko3D::TextureInfo::view_get(uint32_t p_mipma
 
 void RenderingDeviceDriverDeko3D::_record_op(CommandBufferInfo *p_cmd, const String &p_op) {
 #ifdef DEBUG_ENABLED
-	if (p_cmd != nullptr && p_cmd->ops.size() < 48) {
+	if (p_cmd != nullptr && p_cmd->ops.size() < 200) {
 		p_cmd->ops.push_back(p_op);
 	}
 #endif
@@ -92,8 +94,116 @@ void RenderingDeviceDriverDeko3D::_trace_call(const char *p_name) {
 	}
 	trace_budget--;
 	print_line(vformat("Switch: deko3d call %s", p_name));
+	_record_op(current_cmd, p_name);
 #endif
 }
+
+
+// Runs a matrix of buffer->image copies, each on its own queue, so one boot answers several questions
+// about which shapes deko3d accepts. A faulted queue does not affect the following cases.
+void RenderingDeviceDriverDeko3D::_copy_selftest() {
+	print_line("Switch: copy self-test");
+
+	struct Case {
+		DkImageFormat format;
+		uint32_t bpp;
+		uint32_t width;
+		uint32_t height;
+		uint32_t row_length;
+		uint32_t copy_width;
+		const char *label;
+	};
+	static const Case cases[] = {
+		// No known-failing control: a failing case ends the run, so the informative cases come first.
+		{ DkImageFormat_RGBA8_Unorm, 4, 8, 4, 0, 8, "B 8w copy 8w row0 (32B, derived)" },
+		{ DkImageFormat_RGBA8_Unorm, 4, 16, 4, 0, 16, "C 16w copy 16w row0 (64B, derived)" },
+		{ DkImageFormat_RG8_Unorm, 2, 160, 4, 0, 160, "D 160w copy 160w row0 (320B, derived)" },
+		{ DkImageFormat_RG8_Unorm, 2, 160, 560, 0, 160, "E 160x560 copy full row0 (320B, derived)" },
+	};
+
+	for (const Case &test : cases) {
+		DkQueueMaker queue_maker;
+		dkQueueMakerDefaults(&queue_maker, device);
+		DkQueue test_queue = dkQueueCreate(&queue_maker);
+		if (test_queue == nullptr) {
+			print_line(vformat("Switch: selftest %-38s -> QUEUE FAILED", test.label));
+			continue;
+		}
+
+		// With a derived pitch the source still has to hold the data, so size it from the copy width.
+		const uint32_t row_texels = test.row_length != 0 ? test.row_length : test.copy_width;
+		const uint32_t row_bytes = row_texels * test.bpp;
+		const uint32_t needed = Deko3DCommon::align_up(row_bytes * test.height, 0x1000);
+
+		DkMemBlockMaker block_maker;
+		dkMemBlockMakerDefaults(&block_maker, device, needed);
+		block_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+		DkMemBlock src_block = dkMemBlockCreate(&block_maker);
+		if (src_block == nullptr) {
+			print_line(vformat("Switch: selftest %-38s -> BLOCK FAILED", test.label));
+			dkQueueDestroy(test_queue);
+			continue;
+		}
+
+		DkImageLayoutMaker layout_maker;
+		dkImageLayoutMakerDefaults(&layout_maker, device);
+		layout_maker.type = DkImageType_2D;
+		layout_maker.format = test.format;
+		layout_maker.dimensions[0] = test.width;
+		layout_maker.dimensions[1] = test.height;
+		layout_maker.mipLevels = 1;
+		layout_maker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+		DkImageLayout layout;
+		dkImageLayoutInitialize(&layout, &layout_maker);
+
+		const uint32_t image_alignment = MAX((uint32_t)dkImageLayoutGetAlignment(&layout), (uint32_t)DK_MEMBLOCK_ALIGNMENT);
+		DkMemBlockMaker image_block_maker;
+		dkMemBlockMakerDefaults(&image_block_maker, device,
+				Deko3DCommon::align_up((uint32_t)dkImageLayoutGetSize(&layout) + image_alignment, (uint32_t)DK_MEMBLOCK_ALIGNMENT));
+		image_block_maker.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+		DkMemBlock image_block = dkMemBlockCreate(&image_block_maker);
+		if (image_block == nullptr) {
+			print_line(vformat("Switch: selftest %-38s -> IMAGE BLOCK FAILED", test.label));
+			dkMemBlockDestroy(src_block);
+			dkQueueDestroy(test_queue);
+			continue;
+		}
+
+		const uint32_t base = (uint32_t)dkMemBlockGetGpuAddr(image_block);
+		DkImage image;
+		dkImageInitialize(&image, &layout, image_block, Deko3DCommon::align_up(base, image_alignment) - base);
+		DkImageView view;
+		dkImageViewDefaults(&view, &image);
+
+		DkMemBlockMaker cmd_block_maker;
+		dkMemBlockMakerDefaults(&cmd_block_maker, device, 0x10000);
+		cmd_block_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+		DkMemBlock cmd_block = dkMemBlockCreate(&cmd_block_maker);
+		DkCmdBufMaker cmd_maker;
+		dkCmdBufMakerDefaults(&cmd_maker, device);
+		DkCmdBuf cmdbuf = dkCmdBufCreate(&cmd_maker);
+		dkCmdBufAddMemory(cmdbuf, cmd_block, 0, 0x10000);
+
+		DkCopyBuf copy = { dkMemBlockGetGpuAddr(src_block), test.row_length, test.row_length == 0 ? 0u : test.height };
+		DkImageRect rect = { 0, 0, 0, test.copy_width, test.height, 1 };
+		dkCmdBufCopyBufferToImage(cmdbuf, &copy, &view, &rect, 0);
+		dkQueueSubmitCommands(test_queue, dkCmdBufFinishList(cmdbuf));
+		dkQueueFlush(test_queue);
+		dkQueueWaitIdle(test_queue);
+
+		print_line(vformat("Switch: selftest %-38s -> %s", test.label, dkQueueIsInErrorState(test_queue) ? "FAILED" : "ok"));
+
+		dkCmdBufDestroy(cmdbuf);
+		dkMemBlockDestroy(cmd_block);
+		dkMemBlockDestroy(image_block);
+		dkMemBlockDestroy(src_block);
+		dkQueueDestroy(test_queue);
+	}
+	print_line("Switch: copy self-test done");
+}
+
+// Long enough that a slow frame is never mistaken for a hang, short enough to surface a real one.
+static constexpr int64_t FENCE_TIMEOUT_NS = 2'000'000'000;
 
 RenderingDeviceDriverDeko3D::RenderingDeviceDriverDeko3D(RenderingContextDriverDeko3D *p_context_driver) {
 	context_driver = p_context_driver;
@@ -107,6 +217,13 @@ Error RenderingDeviceDriverDeko3D::initialize(uint32_t p_device_index, uint32_t 
 
 	device = context_driver->get_device();
 	queue = context_driver->get_queue();
+
+	for (const String &arg : OS::get_singleton()->get_cmdline_args()) {
+		if (arg == "--switch-copy-selftest") {
+			_copy_selftest();
+		}
+	}
+
 	frame_count = CLAMP(p_frame_count, 1u, (uint32_t)Deko3DCommon::MAX_FRAMES);
 
 	capabilities.device_family = DEVICE_UNKNOWN;
@@ -127,7 +244,9 @@ RDD::BufferID RenderingDeviceDriverDeko3D::buffer_create(uint64_t p_size, BitFie
 
 	// Buffers live in GPU-visible memory; the CPU side is mapped when the buffer is host-writable.
 	uint32_t flags = DkMemBlockFlags_GpuCached;
-	if (p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU) {
+	// Dynamic buffers are written from the CPU every frame, so they must be mappable even when the
+	// engine asks for GPU memory: `buffer_map` otherwise hands out a null pointer.
+	if (p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU || dynamic) {
 		flags |= DkMemBlockFlags_CpuUncached;
 	}
 
@@ -135,12 +254,24 @@ RDD::BufferID RenderingDeviceDriverDeko3D::buffer_create(uint64_t p_size, BitFie
 	memnew_placement(buffer, BufferInfo);
 	buffer->size = p_size;
 	buffer->dynamic = dynamic;
+#ifdef DEBUG_ENABLED
+	print_line(vformat("Switch: buffer_create size=%d total=%d dynamic=%d cpu=%d frames=%d",
+			(int)p_size, (int)total_size, (int)dynamic, (int)(p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU), (int)p_frames_drawn));
+#endif
+	if (total_size > 0x7FFFFFFFull) {
+		ERR_PRINT("Switch: refusing an absurdly large buffer allocation.");
+		buffers_allocator.free(buffer);
+		return BufferID();
+	}
 	buffer->memblock = _mem_block_create((uint32_t)total_size, flags);
 	if (buffer->memblock == nullptr) {
 		buffers_allocator.free(buffer);
 		ERR_FAIL_V_MSG(BufferID(), "Switch: failed to allocate a buffer.");
 	}
 	buffer->gpu_addr = dkMemBlockGetGpuAddr(buffer->memblock);
+#ifdef DEBUG_ENABLED
+	print_line(vformat("Switch: buffer_create done addr=0x%08x", (uint32_t)buffer->gpu_addr));
+#endif
 	buffer->cpu_addr = (flags & DkMemBlockFlags_CpuUncached) ? (uint8_t *)dkMemBlockGetCpuAddr(buffer->memblock) : nullptr;
 
 	return BufferID(buffer);
@@ -181,6 +312,10 @@ uint8_t *RenderingDeviceDriverDeko3D::buffer_persistent_map_advance(BufferID p_b
 	ERR_FAIL_COND_V_MSG(buffer->last_frame_mapped == p_frames_drawn, nullptr, "Switch: a dynamic buffer must only be mapped once per frame.");
 	buffer->last_frame_mapped = p_frames_drawn;
 #endif
+	if (buffer->cpu_addr == nullptr) {
+		ERR_PRINT_ONCE("Switch: dynamic buffer is not CPU-mapped; uploads into it will be skipped.");
+		return nullptr;
+	}
 	buffer->frame_idx = (buffer->frame_idx + 1u) % frame_count;
 	return buffer->cpu_addr + buffer->frame_idx * buffer->size;
 }
@@ -265,17 +400,11 @@ RDD::TextureID RenderingDeviceDriverDeko3D::texture_create(const TextureFormat &
 	// The engine clears textures by binding them as render targets, so every image is created renderable
 	// (binding one that lacks DkImageFlags_UsageRender faults the GPU instead of failing cleanly).
 	layout_maker.flags |= DkImageFlags_UsageRender;
-	// The 2D engine can only touch 1D/2D images; 3D images are sampled without it.
+	// Likewise for uploads: any texture can be the destination of a buffer copy (the engine does not
+	// advertise which ones will be), and a copy into an image without this flag faults the queue. The
+	// flag is invalid for 3D images, which are uploaded another way.
 	if (p_format.texture_type != TEXTURE_TYPE_3D) {
-		if (p_format.usage_bits & TEXTURE_USAGE_SAMPLING_BIT) {
-			layout_maker.flags |= DkImageFlags_Usage2DEngine;
-		}
-		if (p_format.usage_bits & (TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_STORAGE_ATOMIC_BIT)) {
-			layout_maker.flags |= DkImageFlags_Usage2DEngine;
-		}
-		if (p_format.usage_bits & (TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT | TEXTURE_USAGE_CPU_READ_BIT)) {
-			layout_maker.flags |= DkImageFlags_Usage2DEngine;
-		}
+		layout_maker.flags |= DkImageFlags_Usage2DEngine;
 	}
 
 	if (p_format.samples != TEXTURE_SAMPLES_1) {
@@ -295,15 +424,22 @@ RDD::TextureID RenderingDeviceDriverDeko3D::texture_create(const TextureFormat &
 	}
 
 	dkImageLayoutInitialize(&texture->layout, &layout_maker);
-	texture->allocation_size = Deko3DCommon::align_up((uint32_t)dkImageLayoutGetSize(&texture->layout),
-			MAX((uint32_t)dkImageLayoutGetAlignment(&texture->layout), (uint32_t)DK_MEMBLOCK_ALIGNMENT));
 
-	texture->memblock = _mem_block_create((uint32_t)texture->allocation_size, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+	// Image memory must start at the layout's own alignment, which is usually far larger than the
+	// memblock alignment (a block is only 0x1000-aligned), so the image is placed at the first aligned
+	// address inside an oversized block instead of at offset 0.
+	const uint32_t image_alignment = MAX((uint32_t)dkImageLayoutGetAlignment(&texture->layout), (uint32_t)DK_MEMBLOCK_ALIGNMENT);
+	texture->allocation_size = (uint32_t)dkImageLayoutGetSize(&texture->layout) + image_alignment;
+
+	texture->memblock = _mem_block_create(Deko3DCommon::align_up(texture->allocation_size, DK_MEMBLOCK_ALIGNMENT), DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
 	if (texture->memblock == nullptr) {
 		_texture_free(texture);
 		ERR_FAIL_V_MSG(TextureID(), "Switch: failed to allocate texture memory.");
 	}
-	dkImageInitialize(&texture->image, &texture->layout, texture->memblock, 0);
+
+	const uint32_t block_base = (uint32_t)dkMemBlockGetGpuAddr(texture->memblock);
+	const uint32_t image_offset = Deko3DCommon::align_up(block_base, image_alignment) - block_base;
+	dkImageInitialize(&texture->image, &texture->layout, texture->memblock, image_offset);
 
 	return TextureID(texture);
 }
@@ -579,7 +715,10 @@ RDD::FenceID RenderingDeviceDriverDeko3D::fence_create() {
 Error RenderingDeviceDriverDeko3D::fence_wait(FenceID p_fence) {
 	FenceInfo *fence = (FenceInfo *)p_fence.id;
 	ERR_FAIL_NULL_V(fence, ERR_INVALID_PARAMETER);
-	dkFenceWait(&fence->fence, -1);
+	// A bounded wait turns a missed signal into a visible message instead of a permanent hang.
+	if (dkFenceWait(&fence->fence, FENCE_TIMEOUT_NS) != 0) {
+		WARN_PRINT_ONCE("Switch: fence wait timed out; the submission never signalled.");
+	}
 	return OK;
 }
 
@@ -634,7 +773,9 @@ Error RenderingDeviceDriverDeko3D::command_queue_execute_and_present(CommandQueu
 	if (p_cmd_fence) {
 		FenceInfo *fence = (FenceInfo *)p_cmd_fence.id;
 		if (fence) {
-			dkQueueSignalFence(queue, &fence->fence, false);
+			// Flushing is part of signalling: without it the GPU never runs these commands and
+			// `fence_wait` blocks forever (which shows up as a silent hang, not an error).
+			dkQueueSignalFence(queue, &fence->fence, true);
 		}
 	}
 
@@ -660,15 +801,22 @@ Error RenderingDeviceDriverDeko3D::command_queue_execute_and_present(CommandQueu
 	for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
 		SwapChainInfo *swap_chain = (SwapChainInfo *)p_swap_chains[i].id;
 		ERR_CONTINUE(swap_chain == nullptr);
-		if (swap_chain->swapchain && swap_chain->acquired) {
+		if (swap_chain->swapchain && swap_chain->pending_count > 0) {
+			// Hand back the oldest acquired image: every acquire must be answered by a present, or the
+			// next acquire blocks forever.
+			const uint32_t slot = swap_chain->pending_slots[0];
+			for (uint32_t i = 1; i < swap_chain->pending_count; i++) {
+				swap_chain->pending_slots[i - 1] = swap_chain->pending_slots[i];
+			}
+			swap_chain->pending_count--;
 #ifdef DEBUG_ENABLED
 			if (present_count < 12 || (present_count % 200) == 0) {
-				print_line(vformat("Switch: present #%d slot %d (%dx%d)", present_count, swap_chain->current_slot,
+				print_line(vformat("Switch: present #%d slot %d (%dx%d)", present_count, slot,
 						swap_chain->width, swap_chain->height));
 			}
 			present_count++;
 #endif
-			dkQueuePresentImage(queue, swap_chain->swapchain, (int)swap_chain->current_slot);
+			dkQueuePresentImage(queue, swap_chain->swapchain, (int)slot);
 			swap_chain->acquired = false;
 		}
 	}
@@ -748,6 +896,8 @@ bool RenderingDeviceDriverDeko3D::command_buffer_begin(CommandBufferID p_cmd_buf
 	ERR_FAIL_NULL_V(cmd, false);
 	dkCmdBufClear(cmd->cmd_buf);
 	cmd->ops.clear();
+	current_cmd = cmd;
+
 	return true;
 }
 
@@ -756,6 +906,7 @@ bool RenderingDeviceDriverDeko3D::command_buffer_begin_secondary(CommandBufferID
 }
 
 void RenderingDeviceDriverDeko3D::command_buffer_end(CommandBufferID p_cmd_buffer) {
+	current_cmd = nullptr;
 	_trace_call("command_buffer_end");
 }
 
@@ -839,6 +990,9 @@ Error RenderingDeviceDriverDeko3D::swap_chain_resize(CommandQueueID p_cmd_queue,
 
 	DkSwapchainMaker maker;
 	dkSwapchainMakerDefaults(&maker, device, surface->window, images, SwapChainInfo::IMAGE_COUNT);
+	print_line(vformat("Switch: swapchain %dx%d, %d images of %d bytes each, window %s",
+			(int)swap_chain->width, (int)swap_chain->height, (int)SwapChainInfo::IMAGE_COUNT,
+			(int)image_size, surface->window != nullptr ? "ok" : "null"));
 	swap_chain->swapchain = dkSwapchainCreate(&maker);
 	ERR_FAIL_NULL_V_MSG(swap_chain->swapchain, ERR_CANT_CREATE, "Switch: failed to create the deko3d swapchain.");
 	dkSwapchainSetSwapInterval(swap_chain->swapchain, surface->vsync_mode == DisplayServerEnums::VSyncMode::VSYNC_ENABLED ? 1 : 0);
@@ -860,9 +1014,18 @@ RDD::FramebufferID RenderingDeviceDriverDeko3D::swap_chain_acquire_framebuffer(C
 	DkFence fence;
 	int slot = 0;
 	dkSwapchainAcquireImage(swap_chain->swapchain, &slot, &fence);
-	dkFenceWait(&fence, -1);
+	if (dkFenceWait(&fence, FENCE_TIMEOUT_NS) != 0 || slot < 0) {
+		// No image became available. Carrying on with a slot we do not own would present someone
+		// else's image and starve the pool, so the frame is skipped instead.
+		ERR_PRINT_ONCE("Switch: no swapchain image available; skipping this frame.");
+		r_resize_required = true;
+		return FramebufferID();
+	}
 	swap_chain->current_slot = (uint32_t)slot;
 	swap_chain->acquired = true;
+	if (swap_chain->pending_count < SwapChainInfo::MAX_PENDING) {
+		swap_chain->pending_slots[swap_chain->pending_count++] = (uint32_t)slot;
+	}
 
 	// The framebuffer wraps the acquired image: it has no render target textures of its own, the render
 	// pass binds `swap_chain->image_views[slot]` instead.
@@ -1019,8 +1182,12 @@ RDD::ShaderID RenderingDeviceDriverDeko3D::shader_create_from_container(const Re
 
 		ShaderInfo::Stage &shader_stage = shader->stages[stage.shader_stage];
 		shader_stage.dk_stage = dk_stage;
-		shader_stage.memblock = _mem_block_create(Deko3DCommon::align_up(code_size, DK_SHADER_CODE_ALIGNMENT),
-				DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+		// `dkShaderInitialize` only accepts code memory; the code must start on a
+		// `DK_SHADER_CODE_ALIGNMENT` boundary and may not extend into the block's last
+		// `DK_SHADER_CODE_UNUSABLE_SIZE` bytes.
+		shader_stage.memblock = _mem_block_create(
+				Deko3DCommon::align_up(code_size, DK_SHADER_CODE_ALIGNMENT) + DK_SHADER_CODE_UNUSABLE_SIZE,
+				DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
 		ERR_CONTINUE(shader_stage.memblock == nullptr);
 		memcpy(dkMemBlockGetCpuAddr(shader_stage.memblock), code.ptr() + control_size, code_size);
 
@@ -1107,6 +1274,29 @@ void RenderingDeviceDriverDeko3D::command_clear_buffer(CommandBufferID p_cmd_buf
 	dkMemBlockFlushCpuCache(buffer->memblock, (uint32_t)p_offset, (uint32_t)p_size);
 }
 
+// Temporarily suppresses classes of copy commands so a faulting submit can be bisected from `args.txt`
+// without a rebuild: `--switch-skip-copies tex|buf|both`.
+static bool _skip_copies(const char *p_kind) {
+	const List<String> args = OS::get_singleton()->get_cmdline_args();
+	String value;
+	const String *prev = nullptr;
+	for (const String &arg : args) {
+		if (prev != nullptr && *prev == "--switch-skip-copies") {
+			value = arg;
+		} else if (arg.begins_with("--switch-skip-copies=")) {
+			value = arg.get_slice("=", 1);
+		}
+		prev = &arg;
+	}
+	if (value.is_empty()) {
+		return false;
+	}
+	if (value == "both") {
+		return true;
+	}
+	return value == p_kind;
+}
+
 void RenderingDeviceDriverDeko3D::command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) {
 	_trace_call("command_copy_buffer");
 	CommandBufferInfo *cmd = cmd_buf_get(p_cmd_buffer);
@@ -1115,9 +1305,32 @@ void RenderingDeviceDriverDeko3D::command_copy_buffer(CommandBufferID p_cmd_buff
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_NULL(src);
 	ERR_FAIL_NULL(dst);
+	if (_skip_copies("buf")) {
+		return;
+	}
 	for (uint32_t region_index = 0; region_index < p_regions.size(); region_index++) {
 		const BufferCopyRegion &region = p_regions[region_index];
-		dkCmdBufCopyBuffer(cmd->cmd_buf, src->gpu_addr + region.src_offset, dst->gpu_addr + region.dst_offset, (uint32_t)region.size);
+#ifdef DEBUG_ENABLED
+		{
+			static int copy_budget = 60;
+			if (copy_budget > 0) {
+				copy_budget--;
+				const uint64_t src_addr = src->gpu_addr + region.src_offset;
+				const uint64_t dst_addr = dst->gpu_addr + region.dst_offset;
+				print_line(vformat("Switch: copybuf src=0x%08x(%d) dst=0x%08x(%d) size=%d align=%d/%d/%d",
+						(uint32_t)src_addr, (int)region.src_offset, (uint32_t)dst_addr, (int)region.dst_offset,
+						(int)region.size, (int)(src_addr % 16), (int)(dst_addr % 16), (int)(region.size % 16)));
+			}
+		}
+#endif
+		// The copy engine moves whole 16-byte units; the engine asks for arbitrary sizes (12 bytes is
+		// common), so the size is padded, but never past the end of the destination buffer.
+		uint32_t size = Deko3DCommon::align_up((uint32_t)region.size, 16);
+		const uint64_t dst_offset = region.dst_offset;
+		if (dst_offset + size > dst->size) {
+			size = (uint32_t)region.size;
+		}
+		dkCmdBufCopyBuffer(cmd->cmd_buf, src->gpu_addr + region.src_offset, dst->gpu_addr + dst_offset, size);
 	}
 }
 
@@ -1200,15 +1413,31 @@ void RenderingDeviceDriverDeko3D::command_copy_buffer_to_texture(CommandBufferID
 	ERR_FAIL_NULL(buffer);
 	ERR_FAIL_NULL(texture);
 
+	if (_skip_copies("tex") ||
+			(_skip_copies("rg8") && texture->format == DATA_FORMAT_R8G8_UNORM) ||
+			(_skip_copies("d16") && texture->format == DATA_FORMAT_D16_UNORM)) {
+		return;
+	}
+
 	for (uint32_t region_index = 0; region_index < p_regions.size(); region_index++) {
 		const BufferTextureCopyRegion &region = p_regions[region_index];
+		if (texture->type == TEXTURE_TYPE_3D) {
+			// The 2D copy engine cannot write 3D images (there is no per-slice view it would accept),
+			// and issuing the copy anyway faults the queue. 3D uploads need a compute pass; until that
+			// exists they are skipped so start-up doesn't kill the GPU.
+			WARN_PRINT_ONCE("Switch: skipping 3D texture uploads (needs a compute copy path).");
+			return;
+		}
+
 		DkCopyBuf copy;
 		copy.addr = buffer->gpu_addr + region.buffer_offset;
 		// deko3d counts texels here; the engine reports a byte pitch.
-		copy.rowLength = region.row_pitch != 0 && texture->bytes_per_pixel != 0
-				? (uint32_t)(region.row_pitch / texture->bytes_per_pixel)
-				: (uint32_t)region.texture_region_size.x;
-		copy.imageHeight = (uint32_t)region.texture_region_size.y;
+		// A tightly packed source needs no pitch description, and deko3d faults the queue when one is
+		// given anyway (for any copy wider than 16 bytes). Leaving both at 0 makes it derive them.
+		const uint32_t copy_width = (uint32_t)region.texture_region_size.x;
+		const bool tightly_packed = region.row_pitch == 0 || region.row_pitch == copy_width * texture->bytes_per_pixel;
+		copy.rowLength = tightly_packed ? 0 : (uint32_t)(region.row_pitch / texture->bytes_per_pixel);
+		copy.imageHeight = tightly_packed ? 0 : (uint32_t)region.texture_region_size.y;
 
 		DkImageView *view = texture->view_get(region.texture_subresource.mipmap, region.texture_subresource.layer);
 		DkImageRect rect = { (uint32_t)region.texture_offset.x, (uint32_t)region.texture_offset.y, (uint32_t)region.texture_offset.z,
@@ -1225,7 +1454,20 @@ void RenderingDeviceDriverDeko3D::command_copy_buffer_to_texture(CommandBufferID
 					texture->width, texture->height, texture->depth, texture->mipmaps));
 		}
 #endif
+#ifdef DEBUG_ENABLED
+		{
+			static int detail_budget = 300;
+			if (detail_budget > 0) {
+				detail_budget--;
+				print_line(vformat("Switch: copy dst dims=%dx%dx%d mips=%d bpp=%d layout=%d/%d | addr_off=%d row=%d h=%d rect=%d,%d,%d %dx%dx%d",
+						(int)texture->width, (int)texture->height, (int)texture->depth,
+						(int)texture->mipmaps, (int)texture->bytes_per_pixel, (int)dkImageLayoutGetSize(&texture->layout), (int)dkImageLayoutGetAlignment(&texture->layout), (int)region.buffer_offset,
+						(int)copy.rowLength, (int)copy.imageHeight, rect.x, rect.y, rect.z, rect.width, rect.height, rect.depth));
+			}
+		}
+#endif
 		_record_op(cmd, vformat("copy_buffer_to_image %s %dx%d mip%d layer%d bufoff%d row%d", FORMAT_NAMES[texture->format], rect.width, rect.height, (int)region.texture_subresource.mipmap, (int)region.texture_subresource.layer, (int)region.buffer_offset, copy.rowLength));
+
 		dkCmdBufCopyBufferToImage(cmd->cmd_buf, &copy, view, &rect, 0);
 	}
 }
@@ -1239,8 +1481,22 @@ void RenderingDeviceDriverDeko3D::command_copy_texture_to_buffer(CommandBufferID
 	ERR_FAIL_NULL(texture);
 	ERR_FAIL_NULL(buffer);
 
+	if (_skip_copies("tex") ||
+			(_skip_copies("rg8") && texture->format == DATA_FORMAT_R8G8_UNORM) ||
+			(_skip_copies("d16") && texture->format == DATA_FORMAT_D16_UNORM)) {
+		return;
+	}
+
 	for (uint32_t region_index = 0; region_index < p_regions.size(); region_index++) {
 		const BufferTextureCopyRegion &region = p_regions[region_index];
+		if (texture->type == TEXTURE_TYPE_3D) {
+			// The 2D copy engine cannot write 3D images (there is no per-slice view it would accept),
+			// and issuing the copy anyway faults the queue. 3D uploads need a compute pass; until that
+			// exists they are skipped so start-up doesn't kill the GPU.
+			WARN_PRINT_ONCE("Switch: skipping 3D texture uploads (needs a compute copy path).");
+			return;
+		}
+
 		DkCopyBuf copy;
 		copy.addr = buffer->gpu_addr + region.buffer_offset;
 		copy.rowLength = region.row_pitch != 0 && texture->bytes_per_pixel != 0
@@ -1737,7 +1993,13 @@ uint64_t RenderingDeviceDriverDeko3D::api_trait_get(ApiTrait p_trait) {
 		case API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT:
 			return 16;
 		case API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP:
-			return 16;
+			// The 2D engine rejects narrow source rows: a 4-texel RGBA8 pitch (16 bytes) faults the
+			// queue, while 16 texels (64 bytes) copies fine. Asking for 64-byte pitches keeps the
+			// engine's staging layout within what the copy engine accepts.
+			return 64;
+		// Maxwell has no framebuffer fetch, so the mobile renderer must tonemap by sampling.
+		case API_TRAIT_FRAMEBUFFER_FETCH:
+			return false;
 		default:
 			return RenderingDeviceDriver::api_trait_get(p_trait);
 	}

@@ -1968,6 +1968,8 @@ public:
 	String get_device_name() const;
 	RenderingDeviceEnums::DeviceType get_device_type() const;
 	String get_device_api_name() const;
+	// Whether the API can read the framebuffer it writes to from within a subpass.
+	bool has_framebuffer_fetch() const;
 	String get_device_api_version() const;
 	String get_device_pipeline_cache_uuid() const;
 

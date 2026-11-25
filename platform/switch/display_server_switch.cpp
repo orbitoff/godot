@@ -59,6 +59,11 @@ DisplayServer *DisplayServerSwitch::create_func(const String &p_rendering_driver
 }
 
 Error DisplayServerSwitch::_create_rendering_device() {
+	// The presenter owns a deko3d device and swapchain on the default window so the screen shows
+	// something before the renderer exists. deko3d allows a single swapchain per native window, so the
+	// presenter has to hand the window over before the rendering device creates its own.
+	presenter.finalize();
+
 	rendering_context = memnew(RenderingContextDriverDeko3D);
 	Error err = rendering_context->initialize();
 	if (err != OK) {

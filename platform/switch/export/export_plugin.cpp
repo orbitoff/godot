@@ -77,6 +77,10 @@ String EditorExportPlatformSwitch::_get_tool(const Ref<EditorExportPreset> &p_pr
 
 void EditorExportPlatformSwitch::get_preset_features(const Ref<EditorExportPreset> &p_preset, List<String> *r_features) const {
 	r_features->push_back("switch");
+	if (!p_preset->is_dedicated_server() && p_preset->get("shader_baker/enabled")) {
+		// deko3d needs its shaders baked on the host: there is no compiler on the console.
+		r_features->push_back("shader_baker");
+	}
 }
 
 void EditorExportPlatformSwitch::get_platform_features(List<String> *r_features) const {
@@ -86,6 +90,8 @@ void EditorExportPlatformSwitch::get_platform_features(List<String> *r_features)
 void EditorExportPlatformSwitch::get_export_options(List<ExportOption> *r_options) const {
 	r_options->push_back(ExportOption(PropertyInfo(Variant::STRING, "custom_template/debug", PROPERTY_HINT_GLOBAL_FILE, "*.elf,*.nro"), ""));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::STRING, "custom_template/release", PROPERTY_HINT_GLOBAL_FILE, "*.elf,*.nro"), ""));
+
+	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "shader_baker/enabled"), true));
 
 	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "nro/enabled"), true));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::STRING, "nro/icon", PROPERTY_HINT_GLOBAL_FILE, "*.jpg"), ""));

@@ -35,6 +35,7 @@
 #include "core/object/class_db.h"
 #include "editor/export/editor_export.h"
 
+
 void register_switch_exporter_types() {
 	GDREGISTER_VIRTUAL_CLASS(EditorExportPlatformSwitch);
 }
@@ -43,4 +44,5 @@ void register_switch_exporter() {
 	Ref<EditorExportPlatformSwitch> platform;
 	platform.instantiate();
 	EditorExport::get_singleton()->add_export_platform(platform);
+
 }

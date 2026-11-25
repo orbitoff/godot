@@ -61,6 +61,14 @@ ToneMapper::ToneMapper(bool p_use_mobile_version) {
 			tonemap_mobile.shader.set_variant_enabled(TONEMAP_MOBILE_MODE_SUBPASS_1D_LUT_MULTIVIEW, false);
 		}
 
+		// Without framebuffer fetch the subpass variants cannot be compiled at all, and a variant that
+		// fails to bake makes the whole group miss the cache at runtime, so they must be disabled rather
+		// than merely unused.
+		if (!RD::get_singleton()->has_framebuffer_fetch()) {
+			tonemap_mobile.shader.set_variant_enabled(TONEMAP_MOBILE_MODE_SUBPASS, false);
+			tonemap_mobile.shader.set_variant_enabled(TONEMAP_MOBILE_MODE_SUBPASS_1D_LUT, false);
+		}
+
 		tonemap_mobile.shader_version = tonemap_mobile.shader.version_create();
 
 		for (int i = 0; i < TONEMAP_MODE_MAX; i++) {

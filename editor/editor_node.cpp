@@ -204,6 +204,9 @@
 #ifdef METAL_ENABLED
 #include "editor/shader/shader_baker/shader_baker_export_plugin_platform_metal.h"
 #endif
+
+// Unconditional: deko3d bakes on the host, so any editor must be able to export to Switch.
+#include "editor/shader/shader_baker/shader_baker_export_plugin_platform_deko3d.h"
 #endif // RD_ENABLED
 
 #ifndef PHYSICS_2D_DISABLED
@@ -9738,6 +9741,12 @@ EditorNode::EditorNode() {
 	shader_baker_export_plugin_platform_metal.instantiate();
 	shader_baker_export_plugin->add_platform(shader_baker_export_plugin_platform_metal);
 #endif
+
+	// Always available: deko3d shaders are baked on the host, so every editor build must be able to
+	// export to Switch no matter which renderer it uses locally.
+	Ref<ShaderBakerExportPluginPlatformDeko3D> shader_baker_export_plugin_platform_deko3d;
+	shader_baker_export_plugin_platform_deko3d.instantiate();
+	shader_baker_export_plugin->add_platform(shader_baker_export_plugin_platform_deko3d);
 
 	EditorExport::get_singleton()->add_export_plugin(shader_baker_export_plugin);
 #endif // RD_ENABLED

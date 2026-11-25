@@ -11,3 +11,7 @@ if env["d3d12"]:
 
 if env["metal"]:
     env.add_source_files(env.editor_sources, "shader_baker_export_plugin_platform_metal.cpp")
+
+# deko3d shaders are baked on the host, so this one is not gated on the host's renderer.
+if "switch" in env.platform_exporters:
+    env.add_source_files(env.editor_sources, "shader_baker_export_plugin_platform_deko3d.cpp")

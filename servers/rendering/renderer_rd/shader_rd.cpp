@@ -676,9 +676,12 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 			continue;
 		}
 		if (variant_size == 0) {
-			// A new variant has been requested, failing the entire load will generate it
+			// This build has no shader compiler, so falling back would fail the entire group.
+			// A variant that was not baked is one this device cannot use (e.g. subpass inputs),
+			// so it is disabled instead of taking the rest of the group down with it.
 			print_verbose(vformat("Shader cache miss for %s due to missing variant %d", name.path_join(group_sha256[p_group]).path_join(_version_get_sha1(p_version)), variant_id));
-			return false;
+			variants_enabled.write[variant_id] = false;
+			continue;
 		}
 		Vector<uint8_t> variant_bytes;
 		variant_bytes.resize(variant_size);

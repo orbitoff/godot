@@ -322,4 +322,7 @@ public:
 	virtual Ref<RenderingShaderContainer> create_container() const = 0;
 	virtual ShaderLanguageVersion get_shader_language_version() const = 0;
 	virtual ShaderSpirvVersion get_shader_spirv_version(ShaderStage p_stage) const = 0;
+	// True when the container's code is baked from source by an external toolchain, i.e. the target has no
+	// compiler at runtime and therefore needs every shader group and variant to be present in the cache.
+	virtual bool bakes_from_source() const { return false; }
 };

@@ -116,7 +116,9 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		uint32_t width = 0;
 		uint32_t height = 0;
 		DataFormat format = DATA_FORMAT_R8G8B8A8_UNORM;
-		static constexpr uint32_t IMAGE_COUNT = 3;
+		// Must match the native window's buffer count (every devkitPro sample uses 2);
+		// dkSwapchainCreate fails with "initialization failure" on a mismatch.
+		static constexpr uint32_t IMAGE_COUNT = 2;
 		DkImageLayout image_layout = {};
 		DkMemBlock image_memory = nullptr;
 		DkImage images[IMAGE_COUNT] = {};
@@ -124,6 +126,11 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		DkSwapchain swapchain = nullptr;
 		uint32_t current_slot = 0;
 		bool acquired = false;
+		// Images acquired but not yet presented, oldest first: the engine can acquire more than one
+		// image before presenting, and deko3d blocks the next acquire until each is handed back.
+		static constexpr uint32_t MAX_PENDING = 4;
+		uint32_t pending_slots[MAX_PENDING] = {};
+		uint32_t pending_count = 0;
 		RenderPassID render_pass;
 		FramebufferID framebuffers[IMAGE_COUNT];
 	};
@@ -183,6 +190,8 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	};
 
 	RenderingContextDriverDeko3D *context_driver = nullptr;
+	// Command buffer currently being recorded, so every call can be logged against it.
+	CommandBufferInfo *current_cmd = nullptr;
 	DkDevice device = nullptr;
 	DkQueue queue = nullptr;
 
@@ -235,6 +244,7 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 
 public:
 	RenderingDeviceDriverDeko3D(RenderingContextDriverDeko3D *p_context_driver);
+	void _copy_selftest();
 	virtual ~RenderingDeviceDriverDeko3D() override;
 
 	virtual Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override;

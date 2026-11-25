@@ -1206,3 +1206,114 @@ without code, deferring the actual shader to `uam`.
 the `.dksh` payloads back into `shaders[i].code_compressed_bytes`. That plus the
 `ShaderBakerExportPluginPlatform` registration is all that remains before a baked shader can reach the
 device; both are export-host-only code paths, which is why the Switch templates build clean without them.
+
+### P5: where the Switch baker platform has to live
+
+Verified by exporting from the Windows editor: `--export-pack "Nintendo Switch"` works, and no
+`shader_baker` entries appear in the `.pck` (the baker has no deko3d platform registered, so it skips).
+
+`platform/switch/export/` **is** compiled into editor builds regardless of host platform: the exporter is
+registered from the generated `editor/export/register_exporters.gen.cpp`, which calls
+`register_switch_exporter()`. So a `ShaderBakerExportPluginPlatform` for deko3d belongs in
+`platform/switch/export/` and must be registered from `register_switch_exporter()` under `TOOLS_ENABLED` -
+**not** behind `DEKO3D_ENABLED`, because editor builds are Windows/macOS/Linux and that macro is only set
+for `platform=switch`. Its `matches_driver()` compares against `"deko3d"`, which is what the export preset
+stores in `rendering/rendering_device/driver`.
+
+Remaining work, in order:
+
+1. `RenderingShaderContainerDeko3D::_set_code_from_source()`: write the stage sources to a temp dir, run
+   `platform/switch/tools/dksh_bake.py` on them (single invocation, manifest-driven), and store the
+   returned `.dksh` bytes in `shaders[i].code_compressed_bytes` with no compression flag.
+2. `ShaderBakerExportPluginPlatformDeko3D` in `platform/switch/export/`, registered from
+   `register_switch_exporter()`; `create_shader_container_format()` returns a
+   `RenderingShaderContainerFormatDeko3D`.
+3. Verify with the export command that produced today's `.pck`:
+   `godot.windows.editor.x86_64.console.exe --headless --path <project> --export-pack "Nintendo Switch" <abs path>.pck`
+   - a correct result contains `shader_baker/switch/deko3d/...` entries whose payloads start with `GRSC`
+     and whose stage payloads start with `DKSH`.
+4. Then the console stops needing glslang, `ShaderRD` loads the baked cache from the pack, and P4b
+   (descriptor sets + draws) becomes verifiable.
+
+---
+
+## 19. P5: the bake pipeline works
+
+`--export-pack "Nintendo Switch"` from the Windows editor now produces a `.pck` containing the baked shader
+cache: **193 `UDEK` containers holding 263 `DKSH` stage payloads** (1.0 MB). The runtime side was already
+correct (`ShaderRD` looks in `shader_cache_res_dir`), so the console no longer needs glslang.
+
+### Wiring that had to exist (each one blocked the pipeline silently)
+
+1. Switch export plugin must advertise the `shader_baker` preset feature - `ShaderBakerExportPlugin::_is_active()`
+   requires it, and nothing platform-specific adds it automatically.
+2. `ShaderBakerExportPluginPlatformDeko3D` lives in `editor/shader/shader_baker/` next to the Vulkan/D3D12/Metal
+   ones and is registered in `editor_node.cpp`. Registering it from `register_switch_exporter()` was wrong: that
+   runs *before* the editor creates the baker plugin, so `add_platform()` found nothing to add. It is also added
+   to that folder's `SCsub`, but ungated by the host renderer (the other three are gated on `env["vulkan"]` etc.).
+   The container (`drivers/deko3d/rendering_shader_container_deko3d.cpp`) has no deko3d dependency, so
+   `editor/SCsub` compiles it into editor builds when the switch exporter is present.
+3. `_set_code_from_spirv()` must still populate `shaders` from `p_shader.shader_stages` (as Vulkan's does),
+   otherwise there is nothing for `_set_code_from_source()` to match baked payloads against.
+4. Parallel bake threads need unique temp file names (shader name + atomic counter).
+
+### Source rewriting (`tools/dksh_bake.py`)
+
+Applied in this order: `#version 460`, `gl_VertexID`/`gl_InstanceID`, strip `GL_EXT_shader_*` extension
+directives, move memory qualifiers before `buffer`, merge separate samplers, flatten descriptor sets,
+specialization constants (dropped, defaults baked), push constants to std140 slot 14.
+
+Merging samplers is the big one: Godot's Vulkan GLSL declares `uniform texture2D` + `uniform sampler` and
+combines them at use sites with `sampler2D(tex, smp)`. The OpenGL frontend only knows combined samplers, so
+declarations are converted, constructors collapsed to the texture name, and unreferenced `uniform sampler`
+objects removed. Function parameters are rewritten only inside parameter lists (`texture2D` -> `sampler2D`,
+bare `sampler` -> `int`), because a blanket token replacement corrupts constructors and macros.
+
+### Still failing (141 stage bakes)
+
+| Feature | Shaders | Notes |
+|---|---|---|
+| Subgroup operations | ClusterRender/ClusterDebug | No equivalent in `uam`'s GLSL. Clustered rendering is core to `mobile`. |
+| FP16 explicit arithmetic types | FsrUpscale (FSR2 set) | The `EXPLICIT_FP16` variants predicted in P1.5; skip these variants instead. |
+| VRS | VrsShaderRD | Unsupported hardware feature; should be skipped. |
+| Opaque type in expression | VolumetricFogProcess | `texture(sampler2D, vec3)` after merging - one case left to trace. |
+
+### Known limitation to carry into P4b
+
+The driver does not yet consume the `texture -> sampler` pairs or the `(set,binding) -> flat slot` map that
+`flatten()` computes: `_set_code_from_source()` throws the returned map away. Combined samplers mean the
+driver must bind the paired sampler at the texture's slot, so the map has to be stored in the container and
+used by `uniform_set_create()`.
+
+---
+
+## 20. The start-up GPU fault: `DkCopyBuf.rowLength`
+
+This one cost the most time, so it is worth recording precisely.
+
+**Symptom**: the first submit of every run (the engine's texture uploads) put the queue into an error
+state, reported later as `dkFenceWait: Queue entered error state … GPU timeout`, after which all GPU work
+was dropped. Nothing in the message named the offending command.
+
+**Cause**: `DkCopyBuf.rowLength` is in texels, and the copy engine rejects a narrow source pitch. A 4-texel
+RGBA8 row (16 bytes) faults the queue; 16 texels (64 bytes) copies correctly. The engine derived the pitch
+from `API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP`, which was 16 bytes, so every start-up upload was rejected.
+The trait is now 64.
+
+**How it was found**: a driver-side self-test (`--switch-copy-selftest`) that built an image, a buffer and a
+command list by hand and ran each variant on its own queue — a faulted queue stays faulted, so variants must
+not share one. Variant 0 (`rowLength = 4`) failed, variant 1 (`rowLength = 16`) passed. Note that a failing
+variant kills the process (Atmosphere on GPU timeout), so a matrix of cases cannot be measured in one run;
+only cases expected to pass can be batched.
+
+**Ruled out along the way** (all innocent, and each cost a round trip): 3D-image uploads,
+`DkImageFlags_Usage2DEngine` gating, image memory alignment, batch size, and the submit/fence path. Two of
+them produced real fixes that happen to be unrelated to this bug: the 2D-engine flag is now set for every
+non-3D image, and image memory starts at the layout's alignment instead of at offset 0.
+
+**Lesson**: deko3d reports a bad copy as a queue-wide GPU timeout minutes later. Bisecting from the driver
+with its own queues is far cheaper than bisecting through the renderer's bring-up.
+
+Still outstanding after this fix: `dkSwapchainCreate: initialization failure` on resize, 3D texture uploads
+(the 2D engine cannot write 3D images; they need a compute copy), and four unbaked `SceneForwardMobile`
+variants (shadow-sampler typing in the GLSL rewriter).
