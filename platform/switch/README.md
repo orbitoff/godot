@@ -179,8 +179,8 @@ dock/undock and resolution switching are exercised.
 --rendering-method dummy --rendering-driver dummy
 ```
 
-Expected: a dark blue-grey screen at the display's refresh rate, `Switch: quit requested (Plus).` exiting
-on the Plus button. The log reports the swapchain size (`1280x720` handheld, `1920x1080` docked) through
+Expected: a dark blue-grey screen at the display's refresh rate, `Switch: quit requested (Plus + Minus).`
+exiting on Plus and Minus held together. The log reports the swapchain size (the system's resolution) through
 `Switch: %s on %s, ...` diagnostics and the app-dir listing.
 
 The headless path is still available:
@@ -235,12 +235,19 @@ address (i.e. when the NRO was started by `nxlink` or by hbmenu's netloader).
   (`builtin_pcre2_with_jit`).
 - No `portlibs/switch` packages are required: everything comes from Godot's bundled `thirdparty/`.
 
-## Quitting
+## Input, audio and quitting
 
-There is no input driver yet, so the engine cannot receive a "quit" event from a project. Pressing
-**Plus** on the controller exits cleanly. While any button is held the log prints
-`Switch: pad buttons down 0x...` once a second, which is how to check that the pad is being read at all
-(the engine does not forward input to the game yet - that is P7).
+Controllers (handheld, Joy-Con pairs or single, Pro Controller; up to 8 players) arrive as Godot joypads.
+Buttons map by position as Godot's `JoyButton` names expect: Nintendo B is `JOY_BUTTON_A` (bottom), A is
+`JOY_BUTTON_B`, Y is `JOY_BUTTON_X`, X is `JOY_BUTTON_Y`; Plus/Minus are Start/Back, ZL/ZR are the trigger axes
+(digital, 0 or 1). The handheld touch screen sends `InputEventScreenTouch`/`InputEventScreenDrag` in render
+pixels. Audio is 48 kHz stereo through `audren` (about 64 ms queued). Leaving focus (HOME menu, sleep) sends
+`NOTIFICATION_APPLICATION_FOCUS_OUT`, silences audio and releases held buttons.
+
+**Plus + Minus** held together quit the engine without going through the HOME menu.
+
+Diagnostics (add to `args.txt`): `--switch-gpu-timing` (per-pass GPU timestamps every 120 frames) and
+`--switch-gpu-breadcrumbs` (on a GPU fault, the render pass and draw that started and never finished).
 
 ### Returning to the launcher on exit
 

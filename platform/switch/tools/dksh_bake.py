@@ -681,7 +681,44 @@ def bake_stage(source, stage, uam_path, extra_args=()):
             data = f.read()
 
     dksh_header(data)  # validates the payload the driver will receive
+    if stage != "comp":
+        data = reserve_crs_stack(data)
     return data, binding_map
+
+
+# Per-warp call/reconvergence stack (CRS) spill area for graphics stages, matching what `uam` gives compute.
+GRAPHICS_CRS_SIZE = 0x800
+
+
+def reserve_crs_stack(data):
+    """Gives a graphics shader somewhere to spill its call/reconvergence stack.
+
+    The hardware keeps a warp's divergence stack (one entry per nested divergent branch or loop exit) on chip
+    and spills it to local memory when it overflows, but only into the area the shader header reserves. `uam`
+    reserves none for graphics stages ("TODO: Proper logic"), so a shader that nests divergent branches inside
+    loops deeply enough, which Godot's per-light code does for pixels at a light's edge, reads its return
+    address back from nowhere and jumps to a wild address: a GPU page fault from the constant/instruction
+    cache ("GCC", VA limit violation). Reserving the same 2 KiB per warp `uam` gives compute avoids it; the
+    queue's per-warp scratch (64 KiB) covers it.
+    """
+    header = dksh_header(data)
+    data = bytearray(data)
+    program = header["programs_offset"]
+    # NvShaderHeader: 0x30 bytes into the code section; CommonWord3 bits 0-23 are the CRS size.
+    sph = header["control_size"] + 0x30
+    word0 = int.from_bytes(data[sph : sph + 4], "little")
+    word3 = int.from_bytes(data[sph + 12 : sph + 16], "little")
+    crs = word3 & 0xFFFFFF
+    if crs >= GRAPHICS_CRS_SIZE:
+        return bytes(data)
+    word3 = (word3 & ~0xFFFFFF) | GRAPHICS_CRS_SIZE
+    word0 |= 1 << 26  # DoesLoadOrStore: the spill is a local-memory access.
+    data[sph : sph + 4] = word0.to_bytes(4, "little")
+    data[sph + 12 : sph + 16] = word3.to_bytes(4, "little")
+    # DkshProgramHeader.per_warp_scratch_sz (sixth word) tells deko3d how much scratch the shader needs.
+    scratch = int.from_bytes(data[program + 20 : program + 24], "little")
+    data[program + 20 : program + 24] = (scratch + GRAPHICS_CRS_SIZE - crs).to_bytes(4, "little")
+    return bytes(data)
 
 
 def bake_manifest(manifest_path):

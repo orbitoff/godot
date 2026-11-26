@@ -57,6 +57,17 @@ class DisplayServerSwitch : public DisplayServer {
 	Size2i screen_size = Size2i(1280, 720);
 	uint32_t resolution_poll = 0;
 	Callable rect_changed_callback;
+	Callable window_event_callback;
+	bool focused = true;
+
+	// Fingers on the handheld screen, by the id `hid` gives them while they stay down.
+	static constexpr int MAX_TOUCHES = 16;
+	struct Touch {
+		bool active = false;
+		Vector2 position;
+	};
+	Touch touches[MAX_TOUCHES];
+	void _process_touch();
 	DisplayServerEnums::VSyncMode vsync_mode = DisplayServerEnums::VSyncMode::VSYNC_ENABLED;
 
 	Error _create_rendering_device();
@@ -78,11 +89,15 @@ class DisplayServerSwitch : public DisplayServer {
 public:
 	static void register_switch_driver();
 
+	// Focus changes come from the applet (HOME menu, sleep, overlays), see `OS_Switch::run`.
+	void send_window_event(DisplayServerEnums::WindowEvent p_event);
+
 	DisplayServerSwitch();
 	~DisplayServerSwitch();
 
 	virtual String get_name() const override { return "switch"; }
-	virtual bool has_feature(DisplayServerEnums::Feature p_feature) const override { return false; }
+	virtual bool has_feature(DisplayServerEnums::Feature p_feature) const override { return p_feature == DisplayServerEnums::FEATURE_TOUCHSCREEN; }
+	virtual bool is_touchscreen_available() const override { return operation_mode == 0; }
 	virtual void process_events() override;
 	virtual void swap_buffers() override;
 
@@ -101,7 +116,7 @@ public:
 	virtual ObjectID window_get_attached_instance_id(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override { return ObjectID(); }
 
 	virtual void window_set_rect_changed_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override { rect_changed_callback = p_callable; }
-	virtual void window_set_window_event_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
+	virtual void window_set_window_event_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override { window_event_callback = p_callable; }
 	virtual void window_set_input_event_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override { input_event_callback = p_callable; }
 	virtual void window_set_input_text_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
 	virtual void window_set_drop_files_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
@@ -138,7 +153,7 @@ public:
 
 	virtual void window_request_attention(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
 	virtual void window_move_to_foreground(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) override {}
-	virtual bool window_is_focused(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override { return true; }
+	virtual bool window_is_focused(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override { return focused; }
 
 	virtual bool window_can_draw(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override { return true; }
 	virtual bool can_any_window_draw() const override { return true; }

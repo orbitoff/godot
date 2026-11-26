@@ -10,9 +10,11 @@ env_switch.Prepend(CPPPATH=["#platform/switch"])
 
 sources = []
 env_switch.add_source_files(sources, [
+    "audio_driver_switch.cpp",
     "deko3d_presenter.cpp",
     "display_server_switch.cpp",
     "godot_switch.cpp",
+    "joypad_switch.cpp",
     "logger_switch.cpp",
     "os_switch.cpp",
     "switch_glue.c",

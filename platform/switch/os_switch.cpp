@@ -37,6 +37,8 @@
 #include "core/os/thread.h"
 #include "core/templates/safe_refcount.h"
 #include "core/version.h"
+#include "display_server_switch.h"
+#include "joypad_switch.h"
 #include "logger_switch.h"
 #include "main/main.h"
 #include "servers/display/display_server.h"
@@ -88,6 +90,8 @@ OS_Switch::OS_Switch() {
 	loggers.push_back(memnew(UnixTerminalLogger));
 	loggers.push_back(memnew(SwitchFileLogger(log_file_path)));
 	_set_logger(memnew(CompositeLogger(loggers)));
+
+	AudioDriverManager::add_driver(&audio_driver);
 }
 
 void OS_Switch::initialize_core() {
@@ -102,7 +106,7 @@ void OS_Switch::initialize_core() {
 	}
 
 	if (switch_glue_input_init() != 0) {
-		WARN_PRINT("Switch: hid initialization failed; the Plus button will not quit the engine.");
+		WARN_PRINT("Switch: hid initialization failed; controllers and touch will not work.");
 	} else if (switch_glue_pad_style() == 0) {
 		WARN_PRINT("Switch: no controller style is available; buttons will not register.");
 	}
@@ -135,6 +139,28 @@ void OS_Switch::initialize() {
 }
 
 void OS_Switch::initialize_joypads() {
+	joypad = memnew(JoypadSwitch);
+	joypad->initialize();
+}
+
+void OS_Switch::_set_focus(bool p_in_focus) {
+	if (p_in_focus == in_focus) {
+		return;
+	}
+	in_focus = p_in_focus;
+
+	// Out of focus (HOME menu, sleep, an overlay) the pads stop reporting, so releases would be lost.
+	audio_driver.set_paused(!p_in_focus);
+	if (!p_in_focus && joypad) {
+		joypad->release_all();
+	}
+	DisplayServerSwitch *display_server = Object::cast_to<DisplayServerSwitch>(DisplayServer::get_singleton());
+	if (display_server) {
+		display_server->send_window_event(p_in_focus ? DisplayServerEnums::WINDOW_EVENT_FOCUS_IN : DisplayServerEnums::WINDOW_EVENT_FOCUS_OUT);
+	}
+	if (main_loop) {
+		main_loop->notification(p_in_focus ? MainLoop::NOTIFICATION_APPLICATION_FOCUS_IN : MainLoop::NOTIFICATION_APPLICATION_FOCUS_OUT);
+	}
 }
 
 void OS_Switch::set_main_loop(MainLoop *p_main_loop) {
@@ -149,6 +175,10 @@ void OS_Switch::delete_main_loop() {
 }
 
 void OS_Switch::finalize() {
+	if (joypad) {
+		memdelete(joypad);
+		joypad = nullptr;
+	}
 	switch_glue_input_exit();
 	switch_glue_entropy_exit();
 	switch_glue_socket_exit();
@@ -169,17 +199,11 @@ void OS_Switch::run() {
 		if (!switch_glue_applet_main_loop()) {
 			break;
 		}
-		// No input driver yet: Plus is the way out without the HOME menu.
-		const uint64_t buttons = switch_glue_pad_update();
-		if (buttons != 0) {
-			static uint64_t last_report = 0;
-			const uint64_t now = get_ticks_usec();
-			if (now - last_report > 1000000) {
-				last_report = now;
-			}
-		}
-		if (buttons & SWITCH_GLUE_BUTTON_PLUS) {
-			print_line("Switch: quit requested (Plus).");
+		_set_focus(switch_glue_applet_in_focus() != 0);
+		const uint64_t held = (joypad && in_focus) ? joypad->process() : 0;
+		// Plus is the game's Start button; Plus and Minus together leave without the HOME menu.
+		if ((held & SWITCH_GLUE_BUTTON_PLUS) && (held & SWITCH_GLUE_BUTTON_MINUS)) {
+			print_line("Switch: quit requested (Plus + Minus).");
 			break;
 		}
 		if (DisplayServer::get_singleton()) {

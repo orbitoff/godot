@@ -44,6 +44,9 @@ struct Deko3DSurfaceData {
 
 class RenderingContextDriverDeko3D : public RenderingContextDriver {
 public:
+	// Last GPU page fault address deko3d reported, 0 when none (see `_report_gpu_fault`).
+	static uint64_t gpu_fault_address;
+
 	struct Surface {
 		void *window = nullptr;
 		uint32_t width = 0;

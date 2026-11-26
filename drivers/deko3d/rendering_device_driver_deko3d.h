@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/templates/hash_map.h"
+#include "core/templates/rb_map.h"
 #include "rendering_context_driver_deko3d.h"
 #include "rendering_shader_container_deko3d.h"
 
@@ -75,6 +76,10 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		// deko3d type the image was laid out with, and the type a slice is seen as (None: the image's own).
 		DkImageType image_type = DkImageType_2D;
 		DkImageType slice_view_type = DkImageType_None;
+		// From the engine's texture view: the format the texture is seen as (None: its own) and the component
+		// swizzle sampling applies (fonts store luminance-alpha as RG and read it as RRRG).
+		DkImageFormat view_format = DkImageFormat_None;
+		DkImageSwizzle swizzle[4] = { DkImageSwizzle_Red, DkImageSwizzle_Green, DkImageSwizzle_Blue, DkImageSwizzle_Alpha };
 		bool is_layered() const {
 			return image_type == DkImageType_1DArray || image_type == DkImageType_2DArray || image_type == DkImageType_2DMSArray ||
 					image_type == DkImageType_Cubemap || image_type == DkImageType_CubemapArray;
@@ -104,6 +109,7 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 			uint32_t code_size = 0;
 		};
 		Stage stages[5];
+		String name;
 		uint32_t stage_mask = 0;
 		uint32_t push_constant_size = 0;
 		ShaderReflection reflection;
@@ -163,6 +169,7 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 
 	struct PipelineInfo {
 		ShaderID shader;
+		bool used = false; // See `_log_first_use`.
 		VertexFormatID vertex_format;
 		RenderPrimitive primitive = RENDER_PRIMITIVE_TRIANGLES;
 		DkRasterizerState rasterizer_state = {};
@@ -206,6 +213,7 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		// command buffer's descriptor arrays intact.
 		LocalVector<uint32_t> image_slots;
 		LocalVector<uint32_t> sampler_slots;
+		uint64_t created_submit = 0;
 	};
 
 	// deko3d binds one image and one sampler descriptor array per command buffer, shared by every stage,
@@ -238,6 +246,49 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		CommandPoolID pool;
 		bool is_compute = false;
 		FramebufferInfo *current_framebuffer = nullptr;
+		// Breadcrumbs (see `_crumb_slot`): one entry per render pass, plus the end of the recording.
+		struct Crumb {
+			uint32_t slot = 0; // Two report slots: begin, end.
+			uint32_t width = 0;
+			uint32_t height = 0;
+			bool swapchain = false;
+			DataFormat formats[4] = { DATA_FORMAT_MAX, DATA_FORMAT_MAX, DATA_FORMAT_MAX, DATA_FORMAT_MAX };
+			uint32_t draws = 0;
+			LocalVector<struct PipelineInfo *> pipelines;
+			// One report per draw, written when the draw has finished; the first missing one is the draw that faulted.
+			struct Draw {
+				uint32_t slot = 0;
+				struct PipelineInfo *pipeline = nullptr;
+				bool indexed = false;
+				uint32_t count = 0;
+				uint32_t instances = 0;
+				uint32_t first = 0;
+				int32_t vertex_offset = 0;
+				uint32_t first_instance = 0;
+				uint32_t push[16] = {};
+				uint64_t vtx_addr = 0;
+				uint64_t idx_addr = 0;
+				bool idx_32 = false;
+				uint32_t texture_mask = 0;
+				uint64_t images[32] = {};
+			};
+			LocalVector<Draw> draw_crumbs;
+		};
+		uint64_t last_idx_addr = 0;
+		bool last_idx_32 = false;
+		LocalVector<Crumb> crumbs;
+		uint32_t end_crumb_slot = UINT32_MAX;
+		// Uploads leave the texture cache stale; one invalidating barrier before the next reader covers all of them.
+		bool upload_barrier_pending = false;
+		// What this recording contains, reported for the first submissions (see `command_queue_execute_and_present`).
+		struct Stats {
+			uint32_t copies = 0;
+			uint32_t barriers = 0;
+			uint32_t render_passes = 0;
+			uint32_t draws = 0;
+			uint32_t dispatches = 0;
+			uint32_t descriptor_tables = 0;
+		} stats;
 		RenderPassInfo *current_render_pass = nullptr;
 		uint32_t current_subpass = 0;
 		PipelineInfo *current_pipeline = nullptr;
@@ -314,6 +365,47 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 
 	// Allocates a memblock whose contents are visible to both CPU and GPU.
 	DkMemBlock _mem_block_create(uint32_t p_size, uint32_t p_flags);
+	void _mem_block_destroy(DkMemBlock p_block);
+	// Every live memblock and the most recently destroyed ones, so that a GPU page fault can be traced to
+	// the allocation it hit (see `_report_gpu_fault`).
+	struct MemBlockRecord {
+		uint64_t gpu_address = 0;
+		uint32_t size = 0;
+		uint32_t flags = 0;
+		uintptr_t caller = 0;
+		uint64_t created_submit = 0;
+		uint64_t destroyed_submit = 0;
+	};
+	HashMap<DkMemBlock, MemBlockRecord> live_mem_blocks;
+	// Live GPU ranges by start address, to check that a descriptor points into memory that exists.
+	RBMap<uint64_t, uint32_t> live_gpu_ranges;
+	bool _gpu_address_is_live(uint64_t p_address) const;
+	static uint64_t _image_descriptor_address(const uint8_t *p_descriptor);
+	static constexpr uint32_t DESTROYED_MEM_BLOCK_HISTORY = 1024;
+	LocalVector<MemBlockRecord> destroyed_mem_blocks;
+	uint32_t destroyed_mem_block_next = 0;
+	void _report_gpu_fault();
+	// GPU breadcrumbs (`--switch-gpu-breadcrumbs`): timestamps reported at the start and end of each render pass and
+	// after each draw into CPU-visible memory, so a fault can be traced to the draw that started and never finished.
+	bool gpu_breadcrumbs = false;
+	static constexpr uint32_t CRUMB_SLOTS = 8192;
+	DkMemBlock crumb_memblock = nullptr;
+	uint32_t crumb_next = 0;
+	struct CrumbSubmission {
+		uint64_t submit = UINT64_MAX;
+		LocalVector<CommandBufferInfo::Crumb> crumbs;
+		uint32_t end_slot = UINT32_MAX;
+	};
+	CrumbSubmission crumb_history[4];
+	uint32_t _crumb_slot(CommandBufferInfo *p_cmd);
+	void _crumb_report(CommandBufferInfo *p_cmd, uint32_t p_slot);
+	void _report_crumbs();
+	void _crumb_draw(CommandBufferInfo *p_cmd, bool p_indexed, uint32_t p_count, uint32_t p_instances, uint32_t p_first, int32_t p_vertex_offset, uint32_t p_first_instance);
+	static void _texture_apply_view(TextureInfo *p_texture, const TextureView &p_view);
+	void _flush_upload_barrier(CommandBufferInfo *p_cmd);
+	uint64_t _buffer_allocation_size(const BufferInfo *p_buffer) const;
+	static uint64_t _copy_buffer_extent(const DkCopyBuf &p_copy, DataFormat p_format, uint32_t p_bytes_per_pixel, uint32_t p_width, uint32_t p_height, uint32_t p_depth);
+	void _log_first_use(CommandBufferInfo *p_cmd, PipelineInfo *p_pipeline);
 	// A memblock cannot be destroyed while queued commands may still read it, so destruction waits
 	// until the queue has moved on: freeing a staging buffer right after recording a copy from it
 	// otherwise hands the GPU unmapped memory, which it reports as a queue-wide timeout.

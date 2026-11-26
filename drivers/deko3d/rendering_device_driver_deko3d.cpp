@@ -42,13 +42,277 @@
 static constexpr uint32_t COMMAND_MEMORY_SIZE = 64 * 1024;
 static constexpr uint32_t COMMAND_MEMORY_GROWTH_SIZE = 256 * 1024;
 
-DkMemBlock RenderingDeviceDriverDeko3D::_mem_block_create(uint32_t p_size, uint32_t p_flags) {
+// Allocation call sites are reported relative to this function, so they can be symbolized against the ELF.
+static void _deko3d_code_anchor() {}
+
+__attribute__((noinline)) DkMemBlock RenderingDeviceDriverDeko3D::_mem_block_create(uint32_t p_size, uint32_t p_flags) {
 	// deko3d rejects sizes that are not a multiple of DK_MEMBLOCK_ALIGNMENT.
 	const uint32_t size = Deko3DCommon::align_up(MAX(p_size, 1u), (uint32_t)DK_MEMBLOCK_ALIGNMENT);
 	DkMemBlockMaker maker;
 	dkMemBlockMakerDefaults(&maker, device, size);
 	maker.flags = p_flags;
-	return dkMemBlockCreate(&maker);
+	DkMemBlock block = dkMemBlockCreate(&maker);
+	if (block != nullptr) {
+		MemBlockRecord record;
+		record.gpu_address = dkMemBlockGetGpuAddr(block);
+		record.size = size;
+		record.flags = p_flags;
+		record.caller = (uintptr_t)__builtin_return_address(0);
+		record.created_submit = submit_count;
+		live_mem_blocks.insert(block, record);
+		live_gpu_ranges.insert(record.gpu_address, size);
+	}
+	return block;
+}
+
+void RenderingDeviceDriverDeko3D::_mem_block_destroy(DkMemBlock p_block) {
+	if (p_block == nullptr) {
+		return;
+	}
+	HashMap<DkMemBlock, MemBlockRecord>::Iterator E = live_mem_blocks.find(p_block);
+	if (E) {
+		MemBlockRecord record = E->value;
+		record.destroyed_submit = submit_count;
+		if (destroyed_mem_blocks.size() < DESTROYED_MEM_BLOCK_HISTORY) {
+			destroyed_mem_blocks.push_back(record);
+		} else {
+			destroyed_mem_blocks[destroyed_mem_block_next] = record;
+		}
+		destroyed_mem_block_next = (destroyed_mem_block_next + 1) % DESTROYED_MEM_BLOCK_HISTORY;
+		live_gpu_ranges.erase(record.gpu_address);
+		live_mem_blocks.remove(E);
+	}
+	dkMemBlockDestroy(p_block);
+}
+
+void RenderingDeviceDriverDeko3D::_log_first_use(CommandBufferInfo *p_cmd, PipelineInfo *p_pipeline) {
+	// A GPU fault names an address, not a draw: what ran for the first time just before it is the suspect.
+	if (p_pipeline->used || !OS::get_singleton()->is_stdout_verbose()) {
+		return;
+	}
+	p_pipeline->used = true;
+	const ShaderInfo *shader = (const ShaderInfo *)p_pipeline->shader.id;
+	String target = "compute";
+	if (p_cmd->current_framebuffer != nullptr) {
+		const FramebufferInfo *framebuffer = p_cmd->current_framebuffer;
+		target = vformat("%dx%d", framebuffer->width, framebuffer->height);
+		if (framebuffer->swap_chain != nullptr) {
+			target += " swapchain";
+		}
+		for (const TextureID &id : framebuffer->attachments) {
+			const TextureInfo *texture = texture_get(id);
+			if (texture != nullptr) {
+				target += vformat(" [fmt %d type %d %dx%dx%d layers %d%s]", (int)texture->format, (int)texture->type, texture->width, texture->height,
+						texture->depth, texture->layers, texture->is_view ? vformat(" view of layer %d mip %d", texture->slice_layer, texture->slice_mipmap) : String());
+			}
+		}
+	}
+	print_line(vformat("Switch: first use of %s pipeline %x (frame %d, submission %d) on %s.", shader ? shader->name : String("?"),
+			(uint64_t)p_pipeline, frames_drawn, submit_count, target));
+}
+
+void RenderingDeviceDriverDeko3D::_flush_upload_barrier(CommandBufferInfo *p_cmd) {
+	if (p_cmd->upload_barrier_pending) {
+		p_cmd->upload_barrier_pending = false;
+		p_cmd->stats.barriers++;
+		dkCmdBufBarrier(p_cmd->cmd_buf, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+	}
+}
+
+bool RenderingDeviceDriverDeko3D::_gpu_address_is_live(uint64_t p_address) const {
+	const RBMap<uint64_t, uint32_t>::Element *E = live_gpu_ranges.find_closest(p_address);
+	return E != nullptr && p_address < E->key() + E->value();
+}
+
+uint64_t RenderingDeviceDriverDeko3D::_image_descriptor_address(const uint8_t *p_descriptor) {
+	// Maxwell texture header: word 1 holds address bits 0-31, the low 16 bits of word 2 bits 32-47.
+	uint32_t words[3];
+	memcpy(words, p_descriptor, sizeof(words));
+	return (uint64_t)words[1] | ((uint64_t)(words[2] & 0xFFFF) << 32);
+}
+
+uint32_t RenderingDeviceDriverDeko3D::_crumb_slot(CommandBufferInfo *p_cmd) {
+	if (!gpu_breadcrumbs) {
+		return UINT32_MAX;
+	}
+	if (crumb_memblock == nullptr) {
+		crumb_memblock = _mem_block_create(CRUMB_SLOTS * 16, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+		if (crumb_memblock == nullptr) {
+			return UINT32_MAX;
+		}
+		memset(dkMemBlockGetCpuAddr(crumb_memblock), 0, CRUMB_SLOTS * 16);
+	}
+	// Two consecutive slots, cleared here: the ring is long enough that the GPU finished with them long ago.
+	const uint32_t slot = crumb_next;
+	crumb_next = (crumb_next + 2) % CRUMB_SLOTS;
+	memset((uint8_t *)dkMemBlockGetCpuAddr(crumb_memblock) + slot * 16, 0, 32);
+	return slot;
+}
+
+void RenderingDeviceDriverDeko3D::_crumb_report(CommandBufferInfo *p_cmd, uint32_t p_slot) {
+	if (p_slot != UINT32_MAX && crumb_memblock != nullptr) {
+		dkCmdBufReportCounter(p_cmd->cmd_buf, DkCounter_Timestamp, dkMemBlockGetGpuAddr(crumb_memblock) + p_slot * 16);
+	}
+}
+
+void RenderingDeviceDriverDeko3D::_crumb_draw(CommandBufferInfo *p_cmd, bool p_indexed, uint32_t p_count, uint32_t p_instances, uint32_t p_first, int32_t p_vertex_offset, uint32_t p_first_instance) {
+	if (p_cmd->crumbs.is_empty() || p_cmd->current_framebuffer == nullptr) {
+		return;
+	}
+	const uint32_t slot = _crumb_slot(p_cmd);
+	if (slot == UINT32_MAX) {
+		return;
+	}
+	CommandBufferInfo::Crumb::Draw draw;
+	draw.slot = slot;
+	draw.pipeline = p_cmd->current_pipeline;
+	draw.indexed = p_indexed;
+	draw.count = p_count;
+	draw.instances = p_instances;
+	draw.first = p_first;
+	draw.vertex_offset = p_vertex_offset;
+	draw.first_instance = p_first_instance;
+	if (p_cmd->push_cpu_addr != nullptr) {
+		memcpy(draw.push, p_cmd->push_cpu_addr + p_cmd->push_current, sizeof(draw.push));
+	}
+	draw.vtx_addr = p_cmd->last_vtx_addr;
+	draw.idx_addr = p_cmd->last_idx_addr;
+	draw.idx_32 = p_cmd->last_idx_32;
+	draw.texture_mask = p_cmd->texture_mask;
+	if (p_cmd->descriptor_cpu_addr != nullptr) {
+		for (uint32_t i = 0; i < MIN((uint32_t)MAX_TEXTURE_SLOTS, 32u); i++) {
+			if (p_cmd->texture_mask & (1u << i)) {
+				draw.images[i] = _image_descriptor_address(p_cmd->descriptor_cpu_addr + i * DESCRIPTOR_SIZE);
+			}
+		}
+	}
+	p_cmd->crumbs[p_cmd->crumbs.size() - 1].draw_crumbs.push_back(draw);
+	_crumb_report(p_cmd, slot);
+}
+
+void RenderingDeviceDriverDeko3D::_report_crumbs() {
+	if (crumb_memblock == nullptr) {
+		return;
+	}
+	const uint64_t *reports = (const uint64_t *)dkMemBlockGetCpuAddr(crumb_memblock);
+	auto reached = [&](uint32_t p_slot) { return p_slot != UINT32_MAX && reports[p_slot * 2 + 1] != 0; };
+	if (!queue_in_error_state) {
+		// Self-check: a submission the GPU has completed must show every marker reached.
+		for (const CrumbSubmission &record : crumb_history) {
+			if (record.submit != UINT64_MAX && record.submit < completed_submits) {
+				uint32_t complete = 0;
+				for (const CommandBufferInfo::Crumb &crumb : record.crumbs) {
+					complete += (reached(crumb.slot) && reached(crumb.slot + 1)) ? 1 : 0;
+				}
+				print_line(vformat("Switch: breadcrumb self-check: submission %d has %d of %d passes marked complete, end %s.", record.submit, complete,
+						record.crumbs.size(), reached(record.end_slot) ? "reached" : "not reached"));
+				return;
+			}
+		}
+		return;
+	}
+	for (const CrumbSubmission &record : crumb_history) {
+		if (record.submit == UINT64_MAX || record.submit < completed_submits) {
+			continue;
+		}
+		print_line(vformat("Switch: submission %d had %d render passes; end of recording %s.", record.submit, record.crumbs.size(),
+				reached(record.end_slot) ? "reached" : "not reached"));
+		for (uint32_t i = 0; i < record.crumbs.size(); i++) {
+			const CommandBufferInfo::Crumb &crumb = record.crumbs[i];
+			const bool began = reached(crumb.slot);
+			const bool ended = reached(crumb.slot + 1);
+			String pipelines;
+			for (const PipelineInfo *pipeline : crumb.pipelines) {
+				const ShaderInfo *shader = (const ShaderInfo *)pipeline->shader.id;
+				pipelines += vformat(" %s/%x", shader ? shader->name : String("?"), (uint64_t)pipeline);
+			}
+			print_line(vformat("Switch:   pass %d %s: %dx%d%s formats %d %d %d %d, %d draws, pipelines:%s", i,
+					ended ? "completed" : (began ? "STARTED, NOT FINISHED" : "not started"), crumb.width, crumb.height,
+					crumb.swapchain ? " swapchain" : "", (int)crumb.formats[0], (int)crumb.formats[1], (int)crumb.formats[2], (int)crumb.formats[3],
+					crumb.draws, pipelines));
+			if (began && !ended) {
+				uint32_t finished = 0;
+				bool detailed = false;
+				for (const CommandBufferInfo::Crumb::Draw &draw : crumb.draw_crumbs) {
+					const ShaderInfo *draw_shader = draw.pipeline ? (const ShaderInfo *)draw.pipeline->shader.id : nullptr;
+					print_line(vformat("Switch:     draw %s: %x %s count %d instances %d first %d first instance %d, push %08x %08x %08x %08x %08x %08x %08x %08x.",
+							reached(draw.slot) ? "finished" : "NOT FINISHED", (uint64_t)draw.pipeline, draw_shader ? draw_shader->name : String("?"), draw.count, draw.instances,
+							draw.first, draw.first_instance, draw.push[0], draw.push[1], draw.push[2], draw.push[3], draw.push[4], draw.push[5], draw.push[6], draw.push[7]));
+					if (reached(draw.slot)) {
+						finished++;
+						continue;
+					}
+					if (detailed) {
+						continue;
+					}
+					detailed = true;
+					const ShaderInfo *shader = draw.pipeline ? (const ShaderInfo *)draw.pipeline->shader.id : nullptr;
+					print_line(vformat("Switch:     first unfinished draw (after %d finished): %s/%x %s count %d instances %d first %d vertex offset %d first instance %d, vtx 0x%x, idx 0x%x (%s).",
+							finished, shader ? shader->name : String("?"), (uint64_t)draw.pipeline, draw.indexed ? "indexed" : "direct", draw.count, draw.instances, draw.first,
+							draw.vertex_offset, draw.first_instance, draw.vtx_addr, draw.idx_addr, draw.idx_32 ? "u32" : "u16"));
+					String push;
+					for (uint32_t w = 0; w < 16; w++) {
+						push += vformat(" %08x", draw.push[w]);
+					}
+					print_line("Switch:     push constants:" + push);
+					String images;
+					for (uint32_t t = 0; t < 32; t++) {
+						if (draw.texture_mask & (1u << t)) {
+							images += vformat(" %d=0x%x", t, draw.images[t]);
+						}
+					}
+					print_line("Switch:     images:" + images);
+				}
+			}
+		}
+	}
+}
+
+void RenderingDeviceDriverDeko3D::_report_gpu_fault() {
+	const uint64_t address = RenderingContextDriverDeko3D::gpu_fault_address;
+	if (address == 0) {
+		return;
+	}
+	const uintptr_t anchor = (uintptr_t)&_deko3d_code_anchor;
+	print_line(vformat("Switch: GPU fault at 0x%x, submission %d (%d completed), %d live memblocks; call sites are relative to _deko3d_code_anchor.",
+			address, submit_count, completed_submits, live_mem_blocks.size()));
+	auto describe = [&](const char *p_what, const MemBlockRecord &p_record) {
+		print_line(vformat("Switch:   %s [0x%x, 0x%x) %d bytes, flags 0x%x, created at submission %d by anchor%+d, destroyed at %d; fault offset %d.",
+				p_what, p_record.gpu_address, p_record.gpu_address + p_record.size, p_record.size, p_record.flags, p_record.created_submit,
+				(int64_t)(p_record.caller - anchor), p_record.destroyed_submit, (int64_t)(address - p_record.gpu_address)));
+	};
+
+	const MemBlockRecord *below = nullptr;
+	const MemBlockRecord *above = nullptr;
+	bool inside_live = false;
+	for (const KeyValue<DkMemBlock, MemBlockRecord> &E : live_mem_blocks) {
+		const MemBlockRecord &record = E.value;
+		if (address >= record.gpu_address && address < record.gpu_address + record.size) {
+			describe("inside live block", record);
+			inside_live = true;
+		} else if (record.gpu_address + record.size <= address) {
+			if (below == nullptr || record.gpu_address > below->gpu_address) {
+				below = &record;
+			}
+		} else if (record.gpu_address > address) {
+			if (above == nullptr || record.gpu_address < above->gpu_address) {
+				above = &record;
+			}
+		}
+	}
+	for (const MemBlockRecord &record : destroyed_mem_blocks) {
+		if (address >= record.gpu_address && address < record.gpu_address + record.size) {
+			describe("inside destroyed block", record);
+		}
+	}
+	if (!inside_live) {
+		if (below != nullptr) {
+			describe("nearest live block below", *below);
+		}
+		if (above != nullptr) {
+			describe("nearest live block above", *above);
+		}
+	}
 }
 
 DkImageView *RenderingDeviceDriverDeko3D::TextureInfo::view_get(uint32_t p_mipmap, uint32_t p_layer, bool p_force_2d) {
@@ -63,6 +327,7 @@ DkImageView *RenderingDeviceDriverDeko3D::TextureInfo::view_get(uint32_t p_mipma
 	// absolute within the image.
 	DkImageView view;
 	dkImageViewDefaults(&view, &image);
+	view.format = view_format;
 	view.mipLevelOffset = (uint8_t)p_mipmap;
 	view.mipLevelCount = 1;
 	// deko3d rejects layer ranges on 3D images (the slice is addressed by the image rect's `z`) and on
@@ -90,6 +355,10 @@ DkImageView *RenderingDeviceDriverDeko3D::TextureInfo::view_get_sampled() {
 	// Defaults describe the whole image: every mip and every layer.
 	DkImageView view;
 	dkImageViewDefaults(&view, &image);
+	view.format = view_format;
+	for (int i = 0; i < 4; i++) {
+		view.swizzle[i] = swizzle[i];
+	}
 	if (is_view) {
 		view.mipLevelOffset = (uint8_t)slice_mipmap;
 		view.mipLevelCount = (uint8_t)MAX(mipmaps, 1u);
@@ -111,7 +380,7 @@ void RenderingDeviceDriverDeko3D::_defer_mem_block_free(DkMemBlock p_block) {
 		return;
 	}
 	if (queue_in_error_state) {
-		dkMemBlockDestroy(p_block);
+		_mem_block_destroy(p_block);
 		return;
 	}
 	deferred_frees.push_back({ p_block, submit_count });
@@ -182,7 +451,7 @@ void RenderingDeviceDriverDeko3D::_release_deferred_frees() {
 	uint32_t kept = 0;
 	for (uint32_t i = 0; i < deferred_frees.size(); i++) {
 		if (deferred_frees[i].submit < completed_submits) {
-			dkMemBlockDestroy(deferred_frees[i].block);
+			_mem_block_destroy(deferred_frees[i].block);
 		} else {
 			deferred_frees[kept++] = deferred_frees[i];
 		}
@@ -194,11 +463,11 @@ void RenderingDeviceDriverDeko3D::_check_queue_error() {
 	if (!queue_in_error_state && dkQueueIsInErrorState(queue)) {
 		queue_in_error_state = true;
 		WARN_PRINT("Switch: the deko3d queue entered an error state; GPU work is no longer submitted.");
+		_report_gpu_fault();
+		_report_crumbs();
 	}
 }
 
-// Runs a matrix of buffer->image copies, each on its own queue, so one boot answers several questions
-// about which shapes deko3d accepts. A faulted queue does not affect the following cases.
 // Long enough that a slow frame is never mistaken for a hang, short enough to surface a real one.
 static constexpr int64_t FENCE_TIMEOUT_NS = 2'000'000'000;
 
@@ -213,19 +482,23 @@ RenderingDeviceDriverDeko3D::~RenderingDeviceDriverDeko3D() {
 		dkQueueWaitIdle(queue);
 	}
 	for (const DeferredFree &free : deferred_frees) {
-		dkMemBlockDestroy(free.block);
+		_mem_block_destroy(free.block);
 	}
 	deferred_frees.clear();
 	if (spec_zero_memblock != nullptr) {
-		dkMemBlockDestroy(spec_zero_memblock);
+		_mem_block_destroy(spec_zero_memblock);
 		spec_zero_memblock = nullptr;
 	}
 	if (timestamp_memblock != nullptr) {
-		dkMemBlockDestroy(timestamp_memblock);
+		_mem_block_destroy(timestamp_memblock);
 		timestamp_memblock = nullptr;
 	}
+	if (crumb_memblock != nullptr) {
+		_mem_block_destroy(crumb_memblock);
+		crumb_memblock = nullptr;
+	}
 	if (sampler_pool_memblock != nullptr) {
-		dkMemBlockDestroy(sampler_pool_memblock);
+		_mem_block_destroy(sampler_pool_memblock);
 		sampler_pool_memblock = nullptr;
 	}
 }
@@ -238,6 +511,7 @@ Error RenderingDeviceDriverDeko3D::initialize(uint32_t p_device_index, uint32_t 
 
 	frame_count = CLAMP(p_frame_count, 1u, (uint32_t)Deko3DCommon::MAX_FRAMES);
 	gpu_timing = OS::get_singleton()->get_cmdline_args().find("--switch-gpu-timing") != nullptr;
+	gpu_breadcrumbs = OS::get_singleton()->get_cmdline_args().find("--switch-gpu-breadcrumbs") != nullptr;
 
 	capabilities.device_family = DEVICE_UNKNOWN;
 	capabilities.version_major = 1;
@@ -374,6 +648,40 @@ static uint32_t _deko3d_tile_shift_for(uint32_t p_rows_or_slices, uint32_t p_uni
 	return shift;
 }
 
+void RenderingDeviceDriverDeko3D::_texture_apply_view(TextureInfo *p_texture, const TextureView &p_view) {
+	if (p_view.format != DATA_FORMAT_MAX) {
+		const DkImageFormat dk_format = Deko3DCommon::image_format(p_view.format);
+		p_texture->view_format = dk_format != p_texture->dk_format ? dk_format : DkImageFormat_None;
+	}
+	const TextureSwizzle components[4] = { p_view.swizzle_r, p_view.swizzle_g, p_view.swizzle_b, p_view.swizzle_a };
+	const DkImageSwizzle identity[4] = { DkImageSwizzle_Red, DkImageSwizzle_Green, DkImageSwizzle_Blue, DkImageSwizzle_Alpha };
+	for (int i = 0; i < 4; i++) {
+		switch (components[i]) {
+			case TEXTURE_SWIZZLE_ZERO:
+				p_texture->swizzle[i] = DkImageSwizzle_Zero;
+				break;
+			case TEXTURE_SWIZZLE_ONE:
+				p_texture->swizzle[i] = DkImageSwizzle_One;
+				break;
+			case TEXTURE_SWIZZLE_R:
+				p_texture->swizzle[i] = DkImageSwizzle_Red;
+				break;
+			case TEXTURE_SWIZZLE_G:
+				p_texture->swizzle[i] = DkImageSwizzle_Green;
+				break;
+			case TEXTURE_SWIZZLE_B:
+				p_texture->swizzle[i] = DkImageSwizzle_Blue;
+				break;
+			case TEXTURE_SWIZZLE_A:
+				p_texture->swizzle[i] = DkImageSwizzle_Alpha;
+				break;
+			default:
+				p_texture->swizzle[i] = identity[i];
+				break;
+		}
+	}
+}
+
 RDD::TextureID RenderingDeviceDriverDeko3D::texture_create(const TextureFormat &p_format, const TextureView &p_view) {
 	const DkImageFormat dk_format = Deko3DCommon::image_format(p_format.format);
 	ERR_FAIL_COND_V_MSG(dk_format == DkImageFormat_None, TextureID(), vformat("Switch: unsupported texture format %s.", FORMAT_NAMES[p_format.format]));
@@ -381,6 +689,7 @@ RDD::TextureID RenderingDeviceDriverDeko3D::texture_create(const TextureFormat &
 	TextureInfo *texture = textures_allocator.alloc();
 	texture->dk_format = dk_format;
 	texture->format = p_format.format;
+	_texture_apply_view(texture, p_view);
 	texture->type = p_format.texture_type;
 	texture->width = p_format.width;
 	texture->height = p_format.height;
@@ -533,6 +842,7 @@ RDD::TextureID RenderingDeviceDriverDeko3D::texture_create_shared(TextureID p_or
 	texture->image = original->image;
 	texture->layout = original->layout;
 	texture->image_type = original->image_type;
+	_texture_apply_view(texture, p_view);
 	return TextureID(texture);
 }
 
@@ -904,9 +1214,13 @@ void RenderingDeviceDriverDeko3D::command_pipeline_barrier(
 	// deko3d does NOT track cross-engine hazards by itself: without a barrier the copy engine can read an
 	// image before the 3D engine's writes land, and sampling a freshly rendered texture sees nothing. A full
 	// barrier is heavy but correct; narrowing it is an optimisation for later.
-	if (p_texture_barriers.size() != 0) {
+	if (cmd->upload_barrier_pending) {
+		_flush_upload_barrier(cmd);
+	} else if (p_texture_barriers.size() != 0) {
+		cmd->stats.barriers++;
 		dkCmdBufBarrier(cmd->cmd_buf, DkBarrier_Full, 0);
 	} else if (p_buffer_barriers.size() != 0 || p_memory_barriers.size() != 0) {
+		cmd->stats.barriers++;
 		dkCmdBufBarrier(cmd->cmd_buf, DkBarrier_Primitives, 0);
 	}
 }
@@ -993,6 +1307,22 @@ Error RenderingDeviceDriverDeko3D::command_queue_execute_and_present(CommandQueu
 			timestamp_pending.push_back({ submit_count, span.start, span.end, span.pass });
 		}
 		cmd->pass_spans.clear();
+		if (!cmd->crumbs.is_empty() || cmd->end_crumb_slot != UINT32_MAX) {
+			CrumbSubmission &record = crumb_history[submit_count % 4];
+			if (record.submit != submit_count) {
+				record.submit = submit_count;
+				record.crumbs.clear();
+			}
+			for (const CommandBufferInfo::Crumb &crumb : cmd->crumbs) {
+				record.crumbs.push_back(crumb);
+			}
+			record.end_slot = cmd->end_crumb_slot;
+		}
+		if (submit_count < 20 && OS::get_singleton()->is_stdout_verbose()) {
+			const CommandBufferInfo::Stats &st = cmd->stats;
+			print_line(vformat("Switch: submission %d: %d copies, %d barriers, %d render passes, %d draws, %d dispatches, %d descriptor tables, %d extra command blocks.",
+					submit_count, st.copies, st.barriers, st.render_passes, st.draws, st.dispatches, st.descriptor_tables, cmd->extra_memblocks.size()));
+		}
 		DkCmdList list = dkCmdBufFinishList(cmd->cmd_buf);
 		if (list != 0) {
 			dkQueueSubmitCommands(queue, list);
@@ -1038,6 +1368,9 @@ Error RenderingDeviceDriverDeko3D::command_queue_execute_and_present(CommandQueu
 
 	_poll_completed_submits();
 	_collect_timestamps();
+	if (submit_count == 40 && crumb_memblock != nullptr) {
+		_report_crumbs();
+	}
 	if (gpu_timing && p_swap_chains.size() > 0) {
 		timing_pass_ordinal = 0;
 		const uint64_t now = OS::get_singleton()->get_ticks_usec();
@@ -1172,6 +1505,10 @@ bool RenderingDeviceDriverDeko3D::command_buffer_begin(CommandBufferID p_cmd_buf
 	cmd->descriptor_pools_bound = false;
 	cmd->push_offset = 0;
 	cmd->push_fresh = true;
+	cmd->upload_barrier_pending = false;
+	cmd->stats = CommandBufferInfo::Stats();
+	cmd->crumbs.clear();
+	cmd->end_crumb_slot = UINT32_MAX;
 
 	return true;
 }
@@ -1181,6 +1518,12 @@ bool RenderingDeviceDriverDeko3D::command_buffer_begin_secondary(CommandBufferID
 }
 
 void RenderingDeviceDriverDeko3D::command_buffer_end(CommandBufferID p_cmd_buffer) {
+	// An upload at the very end must still be visible to the next command buffer.
+	CommandBufferInfo *cmd = cmd_buf_get(p_cmd_buffer);
+	ERR_FAIL_NULL(cmd);
+	_flush_upload_barrier(cmd);
+	cmd->end_crumb_slot = _crumb_slot(cmd);
+	_crumb_report(cmd, cmd->end_crumb_slot);
 }
 
 void RenderingDeviceDriverDeko3D::command_buffer_execute_secondary(CommandBufferID p_cmd_buffer, VectorView<CommandBufferID> p_secondary_cmd_buffers) {
@@ -1236,7 +1579,7 @@ Error RenderingDeviceDriverDeko3D::swap_chain_resize(CommandQueueID p_cmd_queue,
 	}
 	for (uint32_t i = 0; i < SwapChainInfo::IMAGE_COUNT; i++) {
 		if (swap_chain->image_memory[i]) {
-		dkMemBlockDestroy(swap_chain->image_memory[i]);
+		_mem_block_destroy(swap_chain->image_memory[i]);
 			swap_chain->image_memory[i] = nullptr;
 		}
 	}
@@ -1379,7 +1722,7 @@ void RenderingDeviceDriverDeko3D::swap_chain_free(SwapChainID p_swap_chain) {
 	}
 	for (uint32_t i = 0; i < SwapChainInfo::IMAGE_COUNT; i++) {
 		if (swap_chain->image_memory[i]) {
-		dkMemBlockDestroy(swap_chain->image_memory[i]);
+		_mem_block_destroy(swap_chain->image_memory[i]);
 		}
 	}
 	swap_chains_allocator.free(swap_chain);
@@ -1417,6 +1760,7 @@ RDD::ShaderID RenderingDeviceDriverDeko3D::shader_create_from_container(const Re
 	ERR_FAIL_NULL_V_MSG(container, ShaderID(), "Switch: shader container is not in deko3d format (shaders must be baked at export time).");
 
 	ShaderInfo *shader = shaders_allocator.alloc();
+	shader->name = String::utf8(container->shader_name.get_data());
 	shader->reflection = p_shader_container->get_shader_reflection();
 	shader->binding_layout = container->binding_layout;
 	shader->push_constant_size = shader->reflection.push_constant_size;
@@ -1495,19 +1839,17 @@ RDD::ShaderID RenderingDeviceDriverDeko3D::shader_create_from_container(const Re
 void RenderingDeviceDriverDeko3D::shader_free(ShaderID p_shader) {
 	ShaderInfo *shader = (ShaderInfo *)p_shader.id;
 	ERR_FAIL_NULL(shader);
-	shader_destroy_modules(p_shader);
+	for (uint32_t i = 0; i < 5; i++) {
+		_defer_mem_block_free(shader->stages[i].memblock);
+		shader->stages[i].memblock = nullptr;
+	}
 	shaders_allocator.free(shader);
 }
 
 void RenderingDeviceDriverDeko3D::shader_destroy_modules(ShaderID p_shader) {
-	ShaderInfo *shader = (ShaderInfo *)p_shader.id;
-	ERR_FAIL_NULL(shader);
-	for (uint32_t i = 0; i < 5; i++) {
-		if (shader->stages[i].memblock) {
-		dkMemBlockDestroy(shader->stages[i].memblock);
-			shader->stages[i].memblock = nullptr;
-		}
-	}
+	// Vulkan pipelines keep their own copy of the code, so modules can go once the pipelines exist. A deko3d
+	// pipeline binds the shader's code memory directly: it lives until `shader_free`.
+	ERR_FAIL_NULL((ShaderInfo *)p_shader.id);
 }
 
 /*********************/
@@ -1570,6 +1912,7 @@ void RenderingDeviceDriverDeko3D::_bind_descriptor_arrays(CommandBufferInfo *p_c
 		p_cmd->descriptor_table_base = p_cmd->descriptor_offset / DESCRIPTOR_SIZE;
 		p_cmd->descriptor_cpu_addr = (uint8_t *)dkMemBlockGetCpuAddr(p_cmd->descriptor_memblock) + p_cmd->descriptor_offset;
 		p_cmd->descriptor_offset += TABLE_SIZE;
+		p_cmd->stats.descriptor_tables++;
 		memset(p_cmd->descriptor_cpu_addr, 0, TABLE_SIZE);
 		for (uint32_t slot = 0; slot < MAX_TEXTURE_SLOTS; slot++) {
 			p_cmd->slot_samplers[slot] = (uint16_t)default_index;
@@ -1579,7 +1922,8 @@ void RenderingDeviceDriverDeko3D::_bind_descriptor_arrays(CommandBufferInfo *p_c
 
 	if (p_set->cpu_addr != nullptr) {
 		const uint8_t *source = p_set->cpu_addr;
-		for (const uint32_t slot : p_set->image_slots) {
+		for (uint32_t i = 0; i < p_set->image_slots.size(); i++) {
+			const uint32_t slot = p_set->image_slots[i];
 			memcpy(p_cmd->descriptor_cpu_addr + slot * DESCRIPTOR_SIZE, source + slot * DESCRIPTOR_SIZE, DESCRIPTOR_SIZE);
 			p_cmd->texture_mask |= 1u << slot;
 		}
@@ -1633,6 +1977,7 @@ uint32_t RenderingDeviceDriverDeko3D::_flat_slot(const ShaderInfo *p_shader, uin
 RDD::UniformSetID RenderingDeviceDriverDeko3D::uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) {
 	UniformSetInfo *uniform_set = uniform_sets_allocator.alloc();
 	uniform_set->shader = p_shader;
+	uniform_set->created_submit = submit_count;
 	uniform_set->set_index = p_set_index;
 
 	for (uint32_t uniform_index = 0; uniform_index < p_uniforms.size(); uniform_index++) {
@@ -1844,6 +2189,7 @@ void RenderingDeviceDriverDeko3D::command_copy_texture(CommandBufferID p_cmd_buf
 	TextureInfo *src = texture_get(p_src_texture);
 	TextureInfo *dst = texture_get(p_dst_texture);
 	ERR_FAIL_NULL(cmd);
+	_flush_upload_barrier(cmd);
 	ERR_FAIL_NULL(src);
 	ERR_FAIL_NULL(dst);
 
@@ -1880,6 +2226,7 @@ void RenderingDeviceDriverDeko3D::command_resolve_texture(CommandBufferID p_cmd_
 	TextureInfo *src = texture_get(p_src_texture);
 	TextureInfo *dst = texture_get(p_dst_texture);
 	ERR_FAIL_NULL(cmd);
+	_flush_upload_barrier(cmd);
 	ERR_FAIL_NULL(src);
 	ERR_FAIL_NULL(dst);
 	dkCmdBufResolveImage(cmd->cmd_buf, src->view_get(p_src_mipmap, p_src_layer), dst->view_get(p_dst_mipmap, p_dst_layer));
@@ -1911,6 +2258,25 @@ void RenderingDeviceDriverDeko3D::command_clear_depth_stencil_texture(CommandBuf
 	// A depth-only pass has zero colour targets; a null colour view is rejected outright.
 	dkCmdBufBindRenderTargets(cmd->cmd_buf, nullptr, 0, view);
 	dkCmdBufClearDepthStencil(cmd->cmd_buf, true, p_depth, 0xff, p_stencil);
+}
+
+// Bytes a buffer<->image copy touches past `p_copy.addr`, with `rowLength` in bytes. The copy engine does
+// not check the buffer side, and a fault there kills the channel without any error report.
+uint64_t RenderingDeviceDriverDeko3D::_copy_buffer_extent(const DkCopyBuf &p_copy, DataFormat p_format, uint32_t p_bytes_per_pixel, uint32_t p_width, uint32_t p_height, uint32_t p_depth) {
+	uint32_t block_w = 1;
+	uint32_t block_h = 1;
+	RenderingDeviceCommons::get_compressed_image_format_block_dimensions(p_format, block_w, block_h);
+	const uint64_t rows = (p_height + block_h - 1) / block_h;
+	const uint64_t row_bytes = RenderingDeviceCommons::get_image_format_required_size(p_format, p_width, block_h, 1, 1);
+	const uint64_t slice_rows = (MAX(p_copy.imageHeight, p_height) + block_h - 1) / block_h;
+	if (rows == 0 || p_depth == 0) {
+		return 0;
+	}
+	return (uint64_t)p_copy.rowLength * slice_rows * (p_depth - 1) + (uint64_t)p_copy.rowLength * (rows - 1) + MAX(row_bytes, (uint64_t)p_bytes_per_pixel * p_width / block_w);
+}
+
+uint64_t RenderingDeviceDriverDeko3D::_buffer_allocation_size(const BufferInfo *p_buffer) const {
+	return Deko3DCommon::align_up(p_buffer->size * (p_buffer->dynamic ? frame_count : 1u), (uint64_t)DK_MEMBLOCK_ALIGNMENT);
 }
 
 void RenderingDeviceDriverDeko3D::command_copy_buffer_to_texture(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<BufferTextureCopyRegion> p_regions) {
@@ -1961,13 +2327,19 @@ void RenderingDeviceDriverDeko3D::command_copy_buffer_to_texture(CommandBufferID
 			ERR_PRINT_ONCE(vformat("Switch: upload into layer %d of a %d-layer texture skipped.", (int)region.texture_subresource.layer, (int)texture->layers));
 			continue;
 		}
+		const uint64_t extent = region.buffer_offset + _copy_buffer_extent(copy, texture->format, texture->bytes_per_pixel, rect.width, rect.height, rect.depth);
+		if (extent > _buffer_allocation_size(buffer)) {
+			ERR_PRINT(vformat("Switch: an upload would read past its %d-byte staging buffer (offset %d, row %d bytes, %dx%dx%d fmt %d); skipped.",
+					_buffer_allocation_size(buffer), region.buffer_offset, copy.rowLength, rect.width, rect.height, rect.depth, (int)texture->format));
+			continue;
+		}
 
 		dkCmdBufCopyBufferToImage(cmd->cmd_buf, &copy, view, &rect, 0);
-
-		// deko3d only invalidates the image cache at flush boundaries, so a texture uploaded and sampled
-		// within the same batch would read stale memory: make the copy visible to the texture unit here.
-		dkCmdBufBarrier(cmd->cmd_buf, DkBarrier_Full,
-				DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+		cmd->stats.copies++;
+		// deko3d only invalidates the image cache at flush boundaries, so a texture uploaded and sampled within
+		// the same batch would read stale memory. The invalidating barrier goes before the next reader, once
+		// for all the regions in between (Godot splits uploads into many small regions).
+		cmd->upload_barrier_pending = true;
 	}
 }
 
@@ -1976,6 +2348,7 @@ void RenderingDeviceDriverDeko3D::command_copy_texture_to_buffer(CommandBufferID
 	TextureInfo *texture = texture_get(p_src_texture);
 	BufferInfo *buffer = buffer_get(p_dst_buffer);
 	ERR_FAIL_NULL(cmd);
+	_flush_upload_barrier(cmd);
 	ERR_FAIL_NULL(texture);
 	ERR_FAIL_NULL(buffer);
 
@@ -1984,14 +2357,19 @@ void RenderingDeviceDriverDeko3D::command_copy_texture_to_buffer(CommandBufferID
 
 		DkCopyBuf copy;
 		copy.addr = buffer->gpu_addr + region.buffer_offset;
-		copy.rowLength = region.row_pitch != 0 && texture->bytes_per_pixel != 0
-				? (uint32_t)(region.row_pitch / texture->bytes_per_pixel)
-				: (uint32_t)region.texture_region_size.x;
+		// In bytes, as for uploads: the value goes straight to the copy engine's pitch register.
+		copy.rowLength = region.row_pitch != 0 ? (uint32_t)region.row_pitch : (uint32_t)region.texture_region_size.x * texture->bytes_per_pixel;
 		copy.imageHeight = (uint32_t)region.texture_region_size.y;
 
 		DkImageView *view = texture->view_get(region.texture_subresource.mipmap, region.texture_subresource.layer);
 		DkImageRect rect = { (uint32_t)region.texture_offset.x, (uint32_t)region.texture_offset.y, (uint32_t)region.texture_offset.z,
 			(uint32_t)region.texture_region_size.x, (uint32_t)region.texture_region_size.y, (uint32_t)region.texture_region_size.z };
+		const uint64_t extent = region.buffer_offset + _copy_buffer_extent(copy, texture->format, texture->bytes_per_pixel, rect.width, rect.height, rect.depth);
+		if (extent > _buffer_allocation_size(buffer)) {
+			ERR_PRINT(vformat("Switch: a readback would write past its %d-byte buffer (offset %d, row %d bytes, %dx%dx%d fmt %d); skipped.",
+					_buffer_allocation_size(buffer), region.buffer_offset, copy.rowLength, rect.width, rect.height, rect.depth, (int)texture->format));
+			continue;
+		}
 		dkCmdBufCopyImageToBuffer(cmd->cmd_buf, view, &rect, &copy, 0);
 	}
 }
@@ -2047,8 +2425,25 @@ void RenderingDeviceDriverDeko3D::command_begin_render_pass(CommandBufferID p_cm
 	FramebufferInfo *framebuffer = (FramebufferInfo *)p_framebuffer.id;
 	RenderPassInfo *render_pass = (RenderPassInfo *)p_render_pass.id;
 	ERR_FAIL_NULL(cmd);
+	_flush_upload_barrier(cmd);
 	ERR_FAIL_NULL(framebuffer);
 	ERR_FAIL_NULL(render_pass);
+	cmd->stats.render_passes++;
+	{
+		const uint32_t slot = _crumb_slot(cmd);
+		if (slot != UINT32_MAX) {
+			CommandBufferInfo::Crumb crumb;
+			crumb.slot = slot;
+			crumb.width = framebuffer->width;
+			crumb.height = framebuffer->height;
+			crumb.swapchain = framebuffer->swap_chain != nullptr;
+			for (uint32_t i = 0; i < MIN(render_pass->attachments.size(), 4u); i++) {
+				crumb.formats[i] = render_pass->attachments[i].format;
+			}
+			cmd->crumbs.push_back(crumb);
+			_crumb_report(cmd, slot);
+		}
+	}
 
 	cmd->current_framebuffer = framebuffer;
 
@@ -2207,6 +2602,10 @@ void RenderingDeviceDriverDeko3D::command_end_render_pass(CommandBufferID p_cmd_
 		cmd->pass_timestamp_start = UINT32_MAX;
 	}
 
+	if (!cmd->crumbs.is_empty()) {
+		_crumb_report(cmd, cmd->crumbs[cmd->crumbs.size() - 1].slot + 1);
+	}
+
 	// deko3d ends a pass implicitly when the next render target is bound; there is no explicit end.
 	cmd->current_framebuffer = nullptr;
 	cmd->current_render_pass = nullptr;
@@ -2254,6 +2653,13 @@ void RenderingDeviceDriverDeko3D::command_bind_render_pipeline(CommandBufferID p
 	ERR_FAIL_NULL(pipeline);
 
 	cmd->current_pipeline = pipeline;
+	_log_first_use(cmd, pipeline);
+	if (cmd->current_framebuffer != nullptr && !cmd->crumbs.is_empty()) {
+		LocalVector<PipelineInfo *> &pipelines = cmd->crumbs[cmd->crumbs.size() - 1].pipelines;
+		if (pipelines.find(pipeline) < 0) {
+			pipelines.push_back(pipeline);
+		}
+	}
 	// A draw's descriptor state starts here: the sets that follow accumulate into these masks.
 	cmd->texture_mask = 0;
 	cmd->sampler_mask = 0;
@@ -2372,6 +2778,11 @@ void RenderingDeviceDriverDeko3D::command_render_draw(CommandBufferID p_cmd_buff
 	}
 	_bind_draw_descriptors(cmd);
 	dkCmdBufDraw(cmd->cmd_buf, Deko3DCommon::primitive(pipeline->primitive), p_vertex_count, p_instance_count, p_base_vertex, p_first_instance);
+	_crumb_draw(cmd, false, p_vertex_count, p_instance_count, p_base_vertex, 0, p_first_instance);
+	cmd->stats.draws++;
+	if (!cmd->crumbs.is_empty()) {
+		cmd->crumbs[cmd->crumbs.size() - 1].draws++;
+	}
 	cmd->push_fresh = true;
 }
 
@@ -2390,6 +2801,11 @@ void RenderingDeviceDriverDeko3D::command_render_draw_indexed(CommandBufferID p_
 	// over the full target. A stale sample mask, on the other hand, silently discards every fragment.
 	dkCmdBufSetSampleMask(cmd->cmd_buf, 0xFFFFu);
 	dkCmdBufDrawIndexed(cmd->cmd_buf, Deko3DCommon::primitive(pipeline->primitive), p_index_count, p_instance_count, p_first_index, p_vertex_offset, p_first_instance);
+	_crumb_draw(cmd, true, p_index_count, p_instance_count, p_first_index, p_vertex_offset, p_first_instance);
+	cmd->stats.draws++;
+	if (!cmd->crumbs.is_empty()) {
+		cmd->crumbs[cmd->crumbs.size() - 1].draws++;
+	}
 	cmd->push_fresh = true;
 }
 
@@ -2461,6 +2877,8 @@ void RenderingDeviceDriverDeko3D::command_render_bind_index_buffer(CommandBuffer
 	const uint64_t ring_offset = buffer->dynamic ? (uint64_t)buffer->frame_idx * buffer->size : 0;
 	dkCmdBufBindIdxBuffer(cmd->cmd_buf, p_format == INDEX_BUFFER_FORMAT_UINT16 ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32,
 			buffer->gpu_addr + ring_offset + p_offset);
+	cmd->last_idx_addr = buffer->gpu_addr + ring_offset + p_offset;
+	cmd->last_idx_32 = p_format != INDEX_BUFFER_FORMAT_UINT16;
 }
 
 void RenderingDeviceDriverDeko3D::command_render_set_blend_constants(CommandBufferID p_cmd_buffer, const Color &p_constants) {
@@ -2634,6 +3052,7 @@ void RenderingDeviceDriverDeko3D::command_bind_compute_pipeline(CommandBufferID 
 	ERR_FAIL_NULL(cmd);
 	ERR_FAIL_NULL(pipeline);
 	cmd->current_pipeline = pipeline;
+	_log_first_use(cmd, pipeline);
 
 	ShaderInfo *shader = (ShaderInfo *)pipeline->shader.id;
 	if (shader && shader->stages[SHADER_STAGE_COMPUTE].valid) {
@@ -2650,8 +3069,10 @@ void RenderingDeviceDriverDeko3D::command_bind_compute_uniform_sets(CommandBuffe
 void RenderingDeviceDriverDeko3D::command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
 	CommandBufferInfo *cmd = cmd_buf_get(p_cmd_buffer);
 	ERR_FAIL_NULL(cmd);
+	_flush_upload_barrier(cmd);
 	_bind_draw_descriptors(cmd);
 	dkCmdBufDispatchCompute(cmd->cmd_buf, p_x_groups, p_y_groups, p_z_groups);
+	cmd->stats.dispatches++;
 	cmd->push_fresh = true;
 }
 
@@ -2659,6 +3080,7 @@ void RenderingDeviceDriverDeko3D::command_compute_dispatch_indirect(CommandBuffe
 	CommandBufferInfo *cmd = cmd_buf_get(p_cmd_buffer);
 	BufferInfo *indirect = buffer_get(p_indirect_buffer);
 	ERR_FAIL_NULL(cmd);
+	_flush_upload_barrier(cmd);
 	ERR_FAIL_NULL(indirect);
 	_bind_draw_descriptors(cmd);
 	dkCmdBufDispatchComputeIndirect(cmd->cmd_buf, indirect->gpu_addr + p_offset);

@@ -60,12 +60,60 @@ void switch_glue_sleep_ns(uint64_t p_nanoseconds);
 uint64_t switch_glue_tick(void);
 uint64_t switch_glue_tick_freq(void);
 
-// Minimal input: only what the engine itself needs (see `OS_Switch::run`).
+// Input. Button bits are libnx's `HidNpadButton`, style bits its `HidNpadStyleTag`.
+#define SWITCH_GLUE_MAX_PADS 8
+#define SWITCH_GLUE_MAX_TOUCHES 16
+#define SWITCH_GLUE_BUTTON_A (1ULL << 0)
+#define SWITCH_GLUE_BUTTON_B (1ULL << 1)
+#define SWITCH_GLUE_BUTTON_X (1ULL << 2)
+#define SWITCH_GLUE_BUTTON_Y (1ULL << 3)
+#define SWITCH_GLUE_BUTTON_STICK_L (1ULL << 4)
+#define SWITCH_GLUE_BUTTON_STICK_R (1ULL << 5)
+#define SWITCH_GLUE_BUTTON_L (1ULL << 6)
+#define SWITCH_GLUE_BUTTON_R (1ULL << 7)
+#define SWITCH_GLUE_BUTTON_ZL (1ULL << 8)
+#define SWITCH_GLUE_BUTTON_ZR (1ULL << 9)
 #define SWITCH_GLUE_BUTTON_PLUS (1ULL << 10)
+#define SWITCH_GLUE_BUTTON_MINUS (1ULL << 11)
+#define SWITCH_GLUE_BUTTON_LEFT (1ULL << 12)
+#define SWITCH_GLUE_BUTTON_UP (1ULL << 13)
+#define SWITCH_GLUE_BUTTON_RIGHT (1ULL << 14)
+#define SWITCH_GLUE_BUTTON_DOWN (1ULL << 15)
+#define SWITCH_GLUE_STYLE_FULL_KEY (1U << 0)
+#define SWITCH_GLUE_STYLE_HANDHELD (1U << 1)
+#define SWITCH_GLUE_STYLE_JOY_DUAL (1U << 2)
+#define SWITCH_GLUE_STYLE_JOY_LEFT (1U << 3)
+#define SWITCH_GLUE_STYLE_JOY_RIGHT (1U << 4)
+
+typedef struct {
+	uint64_t buttons;
+	int32_t stick_left_x, stick_left_y; // -32767..32767, +Y up.
+	int32_t stick_right_x, stick_right_y;
+	uint32_t style;
+	int32_t connected;
+} SwitchGluePadState;
+
+typedef struct {
+	uint32_t finger_id;
+	uint32_t x, y; // 1280x720 panel coordinates.
+} SwitchGlueTouch;
+
 int32_t switch_glue_input_init(void);
 void switch_glue_input_exit(void);
-uint64_t switch_glue_pad_update(void);
 uint32_t switch_glue_pad_style(void);
+// Updates and reads pad `p_index`. Returns 1 when it is connected.
+int32_t switch_glue_pad_read(int32_t p_index, SwitchGluePadState *r_state);
+int32_t switch_glue_touch_read(SwitchGlueTouch *r_touches, int32_t p_max);
+int32_t switch_glue_applet_in_focus(void);
+
+// Audio output through `audren`: a ring of `p_buffers` interleaved int16 buffers of `p_frames` frames.
+#define SWITCH_GLUE_AUDIO_MAX_BUFFERS 8
+int32_t switch_glue_audio_init(uint32_t p_rate, uint32_t p_channels, uint32_t p_frames, uint32_t p_buffers);
+// Returns a free buffer to fill, or NULL after waiting one audio frame when every buffer is queued.
+int16_t *switch_glue_audio_acquire(int32_t *r_index);
+void switch_glue_audio_submit(int32_t p_index);
+void switch_glue_audio_exit(void);
+void switch_glue_thread_set_priority(int32_t p_priority);
 
 // Chainloads `p_path` when this process exits (libnx `envSetNextLoad`). Returns 0 on success.
 int32_t switch_glue_set_next_load(const char *p_path);

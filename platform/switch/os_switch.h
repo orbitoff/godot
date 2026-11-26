@@ -30,10 +30,20 @@
 
 #pragma once
 
+#include "audio_driver_switch.h"
+
 #include "drivers/unix/os_unix.h"
+
+class JoypadSwitch;
 
 class OS_Switch : public OS_Unix {
 	MainLoop *main_loop = nullptr;
+
+	AudioDriverSwitch audio_driver;
+	JoypadSwitch *joypad = nullptr;
+	bool in_focus = true;
+
+	void _set_focus(bool p_in_focus);
 
 	mutable String executable_path;
 	mutable String temp_path;

@@ -184,7 +184,70 @@ DisplayServerSwitch::~DisplayServerSwitch() {
 	presenter.finalize();
 }
 
+void DisplayServerSwitch::_process_touch() {
+	SwitchGlueTouch current[MAX_TOUCHES];
+	const int count = switch_glue_touch_read(current, MAX_TOUCHES);
+	// The panel reports 1280x720 coordinates whatever the render size is.
+	const Vector2 scale(screen_size.width / 1280.0f, screen_size.height / 720.0f);
+
+	bool down[MAX_TOUCHES] = {};
+	for (int i = 0; i < count; i++) {
+		const int id = (int)current[i].finger_id;
+		if (id < 0 || id >= MAX_TOUCHES) {
+			continue;
+		}
+		down[id] = true;
+		const Vector2 position = Vector2((float)current[i].x, (float)current[i].y) * scale;
+		Touch &touch = touches[id];
+		if (!touch.active) {
+			touch.active = true;
+			touch.position = position;
+			Ref<InputEventScreenTouch> event;
+			event.instantiate();
+			event->set_index(id);
+			event->set_position(position);
+			event->set_pressed(true);
+			Input::get_singleton()->parse_input_event(event);
+		} else if (touch.position != position) {
+			Ref<InputEventScreenDrag> event;
+			event.instantiate();
+			event->set_index(id);
+			event->set_position(position);
+			event->set_relative(position - touch.position);
+			event->set_relative_screen_position(position - touch.position);
+			Input::get_singleton()->parse_input_event(event);
+			touch.position = position;
+		}
+	}
+
+	for (int id = 0; id < MAX_TOUCHES; id++) {
+		if (touches[id].active && !down[id]) {
+			touches[id].active = false;
+			Ref<InputEventScreenTouch> event;
+			event.instantiate();
+			event->set_index(id);
+			event->set_position(touches[id].position);
+			event->set_pressed(false);
+			Input::get_singleton()->parse_input_event(event);
+		}
+	}
+}
+
+void DisplayServerSwitch::send_window_event(DisplayServerEnums::WindowEvent p_event) {
+	if (p_event == DisplayServerEnums::WINDOW_EVENT_FOCUS_IN) {
+		focused = true;
+	} else if (p_event == DisplayServerEnums::WINDOW_EVENT_FOCUS_OUT) {
+		focused = false;
+	}
+	if (window_event_callback.is_valid()) {
+		window_event_callback.call((int)p_event);
+	}
+}
+
 void DisplayServerSwitch::process_events() {
+	if (focused) {
+		_process_touch();
+	}
 	Input::get_singleton()->flush_buffered_events();
 	_update_screen_size();
 }
@@ -197,10 +260,6 @@ void DisplayServerSwitch::window_set_vsync_mode(DisplayServerEnums::VSyncMode p_
 
 void DisplayServerSwitch::swap_buffers() {
 	if (rendering_device) {
-		static bool first_present = true;
-		if (first_present) {
-			first_present = false;
-		}
 		rendering_device->swap_buffers(true);
 		return;
 	}

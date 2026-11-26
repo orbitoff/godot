@@ -30,6 +30,9 @@
 
 #include "rendering_context_driver_deko3d.h"
 
+#include <cstdlib>
+#include <cstring>
+
 #include "rendering_device_driver_deko3d.h"
 
 RenderingContextDriverDeko3D::RenderingContextDriverDeko3D() {
@@ -58,9 +61,17 @@ RenderingContextDriverDeko3D::~RenderingContextDriverDeko3D() {
 	}
 }
 
+uint64_t RenderingContextDriverDeko3D::gpu_fault_address = 0;
+
 static void _deko3d_debug_callback(void *p_userdata, const char *p_context, DkResult p_result, const char *p_message) {
 	// deko3d reports API misuse here (and aborts afterwards in the debug build), so this is the only
 	// place the reason for a driver-side failure becomes visible.
+	if (p_message != nullptr) {
+		const char *address = strstr(p_message, "Address: 0x");
+		if (address != nullptr) {
+			RenderingContextDriverDeko3D::gpu_fault_address = strtoull(address + 11, nullptr, 16);
+		}
+	}
 	ERR_PRINT(vformat("Switch: deko3d error in %s (0x%x): %s",
 			p_context ? p_context : "?", (uint32_t)p_result, p_message ? p_message : ""));
 }

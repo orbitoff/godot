@@ -1646,3 +1646,29 @@ Open: shader-side GPU cost (fp16, runtime spec-constant branches, hardware shado
 Open: 1080p docked and handheld at 60 fps (full-resolution tonemap/canvas/blit chain, shader-side cost:
 fp16, runtime spec-constant branches, hardware shadow compare); the two `TonemapMobile` SUBPASS
 variants; audio/input (P7).
+
+## 30. P7 input/audio, and the "enemy crash" (uam reserves no CRS stack for graphics shaders)
+
+- **P7 done**: `joypad_switch.{h,cpp}` (8 pads, positional mapping, ZL/ZR as trigger axes, events only on
+  change), touch in `DisplayServerSwitch::_process_touch` (panel 1280x720 scaled to the render size),
+  `audio_driver_switch.{h,cpp}` (audren 48 kHz stereo, 3x1024 frames, mixed on its own thread at 0x2B),
+  focus handling in `OS_Switch::_set_focus` (window/main-loop focus events, audio silenced, held buttons
+  released). libnx stays behind `switch_glue`. Plus is Start; Plus + Minus quits. Not done: swkbd, rumble.
+- **Splash hang ("gpu channel kickoff failed")**: a full invalidating barrier after every upload region
+  (Godot splits uploads into 64x64 regions) made a submission the channel refused. Uploads now set
+  `upload_barrier_pending`; one barrier goes before the next reader (pipeline barrier, render pass, dispatch,
+  copy from a texture, end of the command buffer).
+- **Texture views**: swizzles (`TextureView::swizzle_*`) and view formats were ignored; fonts (RG stored,
+  read RRRG) drew opaque red boxes. `_texture_apply_view` fills `DkImageView::swizzle` (sampled views) and
+  `format` (all views). `shader_destroy_modules` is a no-op: a deko3d pipeline uses the shader's code memory.
+- **The crash**: GPU page fault at a wild, repeatable address in the main scene pass, only with lit
+  objects inside a light's range, view-dependent. Fault info `0xd03` = VA-limit violation by the GPC
+  constant/instruction cache: a wild program counter. `uam` sets the shader header's CRS (call/reconvergence
+  stack) size to 0 for every graphics stage (`crs_sz = compute ? 0x800 : 0; // TODO`), so deep divergence in
+  Godot's light loop overflows the on-chip stack with nowhere to spill. `dksh_bake.reserve_crs_stack` patches
+  each graphics DKSH: SPH CommonWord3 CRS size 0x800, DoesLoadOrStore, and `per_warp_scratch_sz` += 0x800
+  (the queue reserves 64 KiB per warp). Confirmed on hardware.
+- **Diagnostics kept** (opt-in): `--switch-gpu-breadcrumbs` (pass/draw markers; on a fault the pass and draw
+  that never finished, with its push constants, buffers and images), the GPU fault report naming the memblock
+  nearest the address (`_report_gpu_fault`), `--verbose` first-use log per pipeline and the first 20
+  submission summaries, and upload/readback bounds checks against the staging buffer.

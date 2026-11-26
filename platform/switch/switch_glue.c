@@ -37,6 +37,7 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,7 +46,7 @@
 
 static int s_socket_refcount = 0;
 static int s_csrng_initialized = 0;
-static PadState s_pad;
+static PadState s_pads[SWITCH_GLUE_MAX_PADS];
 static int s_pad_initialized = 0;
 
 int32_t switch_glue_applet_type(void) {
@@ -163,9 +164,17 @@ int32_t switch_glue_input_init(void) {
 	if (R_FAILED(hidInitialize())) {
 		return -1;
 	}
-	// Without this the supported style set is empty and `padUpdate` reports no buttons at all.
-	padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-	padInitializeAny(&s_pad);
+	// Without this the supported style set is empty and `padUpdate` reports no buttons at all. Pad 0 is
+	// player 1 and also the handheld (attached Joy-Con) controller, which the system gives its own id.
+	padConfigureInput(SWITCH_GLUE_MAX_PADS, HidNpadStyleSet_NpadStandard);
+	for (int i = 0; i < SWITCH_GLUE_MAX_PADS; i++) {
+		uint64_t mask = 1ULL << (HidNpadIdType_No1 + i);
+		if (i == 0) {
+			mask |= 1ULL << HidNpadIdType_Handheld;
+		}
+		padInitializeWithMask(&s_pads[i], mask);
+	}
+	hidInitializeTouchScreen();
 	s_pad_initialized = 1;
 	return 0;
 }
@@ -197,15 +206,186 @@ uint32_t switch_glue_pad_style(void) {
 	if (!s_pad_initialized) {
 		return 0;
 	}
-	return padGetStyleSet(&s_pad);
+	padUpdate(&s_pads[0]);
+	return padGetStyleSet(&s_pads[0]);
 }
 
-uint64_t switch_glue_pad_update(void) {
+int32_t switch_glue_pad_read(int32_t p_index, SwitchGluePadState *r_state) {
+	memset(r_state, 0, sizeof(*r_state));
+	if (!s_pad_initialized || p_index < 0 || p_index >= SWITCH_GLUE_MAX_PADS) {
+		return 0;
+	}
+	PadState *pad = &s_pads[p_index];
+	padUpdate(pad);
+	if (!padIsConnected(pad)) {
+		return 0;
+	}
+	const HidAnalogStickState left = padGetStickPos(pad, 0);
+	const HidAnalogStickState right = padGetStickPos(pad, 1);
+	r_state->connected = 1;
+	r_state->style = padGetStyleSet(pad);
+	r_state->buttons = padGetButtons(pad);
+	r_state->stick_left_x = left.x;
+	r_state->stick_left_y = left.y;
+	r_state->stick_right_x = right.x;
+	r_state->stick_right_y = right.y;
+	return 1;
+}
+
+int32_t switch_glue_touch_read(SwitchGlueTouch *r_touches, int32_t p_max) {
 	if (!s_pad_initialized) {
 		return 0;
 	}
-	padUpdate(&s_pad);
-	return (uint64_t)padGetButtonsDown(&s_pad);
+	HidTouchScreenState state = { 0 };
+	if (hidGetTouchScreenStates(&state, 1) == 0) {
+		return 0;
+	}
+	int32_t count = 0;
+	for (int32_t i = 0; i < state.count && count < p_max; i++) {
+		r_touches[count].finger_id = state.touches[i].finger_id;
+		r_touches[count].x = state.touches[i].x;
+		r_touches[count].y = state.touches[i].y;
+		count++;
+	}
+	return count;
+}
+
+int32_t switch_glue_applet_in_focus(void) {
+	return appletGetFocusState() == AppletFocusState_InFocus ? 1 : 0;
+}
+
+// Audio: one `audren` voice fed from a ring of PCM buffers that share one memory pool.
+
+static AudioDriver s_audio_driver;
+static AudioDriverWaveBuf s_audio_wavebufs[SWITCH_GLUE_AUDIO_MAX_BUFFERS];
+static void *s_audio_pool = NULL;
+static uint32_t s_audio_buffer_count = 0;
+static uint32_t s_audio_buffer_bytes = 0;
+static int s_audio_initialized = 0;
+
+static void _audio_release(int p_close_renderer) {
+	if (s_audio_pool != NULL) {
+		free(s_audio_pool);
+		s_audio_pool = NULL;
+	}
+	if (p_close_renderer) {
+		audrvClose(&s_audio_driver);
+		audrenExit();
+	}
+}
+
+int32_t switch_glue_audio_init(uint32_t p_rate, uint32_t p_channels, uint32_t p_frames, uint32_t p_buffers) {
+	if (s_audio_initialized || p_buffers == 0 || p_buffers > SWITCH_GLUE_AUDIO_MAX_BUFFERS || p_channels == 0 || p_channels > 2) {
+		return -1;
+	}
+	static AudioRendererConfig config;
+	config.output_rate = AudioRendererOutputRate_48kHz;
+	config.num_voices = 4;
+	config.num_effects = 0;
+	config.num_sinks = 1;
+	config.num_mix_objs = 1;
+	config.num_mix_buffers = 2;
+
+	if (R_FAILED(audrenInitialize(&config))) {
+		return -2;
+	}
+	if (R_FAILED(audrvCreate(&s_audio_driver, &config, 2))) {
+		audrenExit();
+		return -3;
+	}
+
+	s_audio_buffer_count = p_buffers;
+	s_audio_buffer_bytes = p_frames * p_channels * sizeof(int16_t);
+	const size_t pool_size = ((size_t)s_audio_buffer_bytes * p_buffers + 0xFFF) & ~(size_t)0xFFF;
+	s_audio_pool = memalign(0x1000, pool_size);
+	if (s_audio_pool == NULL) {
+		_audio_release(1);
+		return -4;
+	}
+	memset(s_audio_pool, 0, pool_size);
+	armDCacheFlush(s_audio_pool, pool_size);
+
+	for (uint32_t i = 0; i < p_buffers; i++) {
+		memset(&s_audio_wavebufs[i], 0, sizeof(AudioDriverWaveBuf));
+		s_audio_wavebufs[i].data_raw = s_audio_pool;
+		s_audio_wavebufs[i].size = pool_size;
+		s_audio_wavebufs[i].start_sample_offset = i * p_frames;
+		s_audio_wavebufs[i].end_sample_offset = (i + 1) * p_frames;
+	}
+
+	const int pool_id = audrvMemPoolAdd(&s_audio_driver, s_audio_pool, pool_size);
+	if (pool_id < 0) {
+		_audio_release(1);
+		return -5;
+	}
+	audrvMemPoolAttach(&s_audio_driver, pool_id);
+
+	static const u8 sink_channels[] = { 0, 1 };
+	audrvDeviceSinkAdd(&s_audio_driver, AUDREN_DEFAULT_DEVICE_NAME, 2, sink_channels);
+	audrvUpdate(&s_audio_driver);
+
+	if (R_FAILED(audrenStartAudioRenderer()) || !audrvVoiceInit(&s_audio_driver, 0, p_channels, PcmFormat_Int16, p_rate)) {
+		_audio_release(1);
+		return -6;
+	}
+	audrvVoiceSetDestinationMix(&s_audio_driver, 0, AUDREN_FINAL_MIX_ID);
+	if (p_channels == 1) {
+		audrvVoiceSetMixFactor(&s_audio_driver, 0, 1.0f, 0, 0);
+		audrvVoiceSetMixFactor(&s_audio_driver, 0, 1.0f, 0, 1);
+	} else {
+		audrvVoiceSetMixFactor(&s_audio_driver, 0, 1.0f, 0, 0);
+		audrvVoiceSetMixFactor(&s_audio_driver, 0, 0.0f, 0, 1);
+		audrvVoiceSetMixFactor(&s_audio_driver, 0, 0.0f, 1, 0);
+		audrvVoiceSetMixFactor(&s_audio_driver, 0, 1.0f, 1, 1);
+	}
+	audrvVoiceStart(&s_audio_driver, 0);
+	audrvUpdate(&s_audio_driver);
+
+	s_audio_initialized = 1;
+	return 0;
+}
+
+int16_t *switch_glue_audio_acquire(int32_t *r_index) {
+	if (!s_audio_initialized) {
+		return NULL;
+	}
+	for (uint32_t i = 0; i < s_audio_buffer_count; i++) {
+		const AudioDriverWaveBufState state = s_audio_wavebufs[i].state;
+		if (state == AudioDriverWaveBufState_Free || state == AudioDriverWaveBufState_Done) {
+			*r_index = (int32_t)i;
+			return (int16_t *)((uint8_t *)s_audio_pool + (size_t)i * s_audio_buffer_bytes);
+		}
+	}
+	// Every buffer is queued: wait for the renderer's next frame (5 ms).
+	audrvUpdate(&s_audio_driver);
+	audrenWaitFrame();
+	return NULL;
+}
+
+void switch_glue_audio_submit(int32_t p_index) {
+	if (!s_audio_initialized || p_index < 0 || (uint32_t)p_index >= s_audio_buffer_count) {
+		return;
+	}
+	armDCacheFlush((uint8_t *)s_audio_pool + (size_t)p_index * s_audio_buffer_bytes, s_audio_buffer_bytes);
+	audrvVoiceAddWaveBuf(&s_audio_driver, 0, &s_audio_wavebufs[p_index]);
+	if (!audrvVoiceIsPlaying(&s_audio_driver, 0)) {
+		audrvVoiceStart(&s_audio_driver, 0);
+	}
+	audrvUpdate(&s_audio_driver);
+}
+
+void switch_glue_audio_exit(void) {
+	if (!s_audio_initialized) {
+		return;
+	}
+	audrvVoiceStop(&s_audio_driver, 0);
+	audrvUpdate(&s_audio_driver);
+	_audio_release(1);
+	s_audio_initialized = 0;
+}
+
+void switch_glue_thread_set_priority(int32_t p_priority) {
+	svcSetThreadPriority(CUR_THREAD_HANDLE, p_priority);
 }
 
 void *switch_glue_get_default_window(void) {
