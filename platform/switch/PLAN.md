@@ -1668,7 +1668,8 @@ variants; audio/input (P7).
   Godot's light loop overflows the on-chip stack with nowhere to spill. `dksh_bake.reserve_crs_stack` patches
   each graphics DKSH: SPH CommonWord3 CRS size 0x800, DoesLoadOrStore, and `per_warp_scratch_sz` += 0x800
   (the queue reserves 64 KiB per warp). Confirmed on hardware.
-- **Diagnostics kept** (opt-in): `--switch-gpu-breadcrumbs` (pass/draw markers; on a fault the pass and draw
-  that never finished, with its push constants, buffers and images), the GPU fault report naming the memblock
-  nearest the address (`_report_gpu_fault`), `--verbose` first-use log per pipeline and the first 20
-  submission summaries, and upload/readback bounds checks against the staging buffer.
+- **Diagnostics kept**: `--switch-gpu-breadcrumbs` (opt-in pass/draw markers; on a fault, the pass and draw
+  that never finished, with its push constants and buffers), the GPU fault report naming the memblock nearest
+  the address (`_report_gpu_fault`, always on, printed only after a fault), and upload/readback bounds checks
+  against the staging buffer. The investigation-only pieces (per-submission counters, per-pipeline first-use
+  log, descriptor checker) were removed.

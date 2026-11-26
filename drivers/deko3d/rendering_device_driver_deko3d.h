@@ -31,7 +31,6 @@
 #pragma once
 
 #include "core/templates/hash_map.h"
-#include "core/templates/rb_map.h"
 #include "rendering_context_driver_deko3d.h"
 #include "rendering_shader_container_deko3d.h"
 
@@ -169,7 +168,6 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 
 	struct PipelineInfo {
 		ShaderID shader;
-		bool used = false; // See `_log_first_use`.
 		VertexFormatID vertex_format;
 		RenderPrimitive primitive = RENDER_PRIMITIVE_TRIANGLES;
 		DkRasterizerState rasterizer_state = {};
@@ -269,8 +267,6 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 				uint64_t vtx_addr = 0;
 				uint64_t idx_addr = 0;
 				bool idx_32 = false;
-				uint32_t texture_mask = 0;
-				uint64_t images[32] = {};
 			};
 			LocalVector<Draw> draw_crumbs;
 		};
@@ -280,15 +276,6 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		uint32_t end_crumb_slot = UINT32_MAX;
 		// Uploads leave the texture cache stale; one invalidating barrier before the next reader covers all of them.
 		bool upload_barrier_pending = false;
-		// What this recording contains, reported for the first submissions (see `command_queue_execute_and_present`).
-		struct Stats {
-			uint32_t copies = 0;
-			uint32_t barriers = 0;
-			uint32_t render_passes = 0;
-			uint32_t draws = 0;
-			uint32_t dispatches = 0;
-			uint32_t descriptor_tables = 0;
-		} stats;
 		RenderPassInfo *current_render_pass = nullptr;
 		uint32_t current_subpass = 0;
 		PipelineInfo *current_pipeline = nullptr;
@@ -377,10 +364,6 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		uint64_t destroyed_submit = 0;
 	};
 	HashMap<DkMemBlock, MemBlockRecord> live_mem_blocks;
-	// Live GPU ranges by start address, to check that a descriptor points into memory that exists.
-	RBMap<uint64_t, uint32_t> live_gpu_ranges;
-	bool _gpu_address_is_live(uint64_t p_address) const;
-	static uint64_t _image_descriptor_address(const uint8_t *p_descriptor);
 	static constexpr uint32_t DESTROYED_MEM_BLOCK_HISTORY = 1024;
 	LocalVector<MemBlockRecord> destroyed_mem_blocks;
 	uint32_t destroyed_mem_block_next = 0;
@@ -405,7 +388,6 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	void _flush_upload_barrier(CommandBufferInfo *p_cmd);
 	uint64_t _buffer_allocation_size(const BufferInfo *p_buffer) const;
 	static uint64_t _copy_buffer_extent(const DkCopyBuf &p_copy, DataFormat p_format, uint32_t p_bytes_per_pixel, uint32_t p_width, uint32_t p_height, uint32_t p_depth);
-	void _log_first_use(CommandBufferInfo *p_cmd, PipelineInfo *p_pipeline);
 	// A memblock cannot be destroyed while queued commands may still read it, so destruction waits
 	// until the queue has moved on: freeing a staging buffer right after recording a copy from it
 	// otherwise hands the GPU unmapped memory, which it reports as a queue-wide timeout.
