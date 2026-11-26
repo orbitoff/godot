@@ -1522,3 +1522,127 @@ run. Two findings, one fix:
 project at export time, so all versions exist when `_customize_shader_version` runs. Until then
 the smoke project remains the debugging target; the real-project pack is kept at
 `bin/lph/last-pod-home.pck`.
+
+## 26. Baking material shader versions, and the end of the debug traces
+
+`SceneShaderForwardMobile` creates one shader version per distinct generated material code, not
+one per shader group. The baker only saw versions that already existed when its hooks ran, so
+materials that are embedded in scenes - and shaders reached only from scripts - produced no cache
+entry and fell back to a runtime compile that deko3d cannot do.
+
+`_customize_resource()` covers materials that are exported as their own resource, which misses
+both of the above. The fix is a sweep at the end of the resource phase: `_end_customize_resources()`
+now walks every shader the editor compiled during the export (`MaterialStorage::shader_get_owned_list()`,
+a new accessor) and bakes each version it finds. Last Pod Home went from 49 to 121 cache files,
+and two of the three versions that used to miss now bake.
+
+The debug scaffolding from the bug hunt (§21) is gone: the call trace, `_record_op`, the copy
+self-test and its `--switch-copy-selftest` hook, the submit/present/frame prints and every
+per-site trace budget. Errors and warnings stay.
+
+**Build hazard**: `modules/modules_enabled.gen.h` and `modules/register_module_types.gen.cpp`
+are generated into the source tree and are shared by every platform. Building the Windows editor
+first leaves the editor's module set (betsy, raycast, openxr, upnp, webxr, xatlas_unwrap,
+objectdb_profiler, lightmapper_rd, camera, cvtt) in place, and the Switch template then links
+against modules that were never compiled for it (`undefined reference to initialize_betsy_module`).
+Delete both files (and `bin/obj/modules/register_module_types.gen.*.o`) whenever the target changes.
+
+## 27. The heap corruption behind every "silent" crash
+
+Every crash of the real project was a CPU Data Abort in newlib's allocator (`_malloc_r`/`_free_r`),
+reported by Atmosphère in `sdmc:/atmosphere/crash_reports/` and symbolised with a `debug_symbols=yes`
+ELF (code layout is identical with and without symbols). The allocator was the victim each time; two
+separate bugs corrupted it.
+
+- **Double construction and destruction of every driver object.** `PagedAllocator::alloc()` already
+  placement-constructs and `free()` already runs the destructor; the driver did both again
+  (`memnew_placement(x, XInfo)` after `alloc()`, `x->~XInfo()` before `free()`). Every `LocalVector`
+  inside a freed object was released twice. Smoke never freed uniform sets or textures mid-run, so it
+  never tripped. Found by heap-walk checkpoints at the entry of each driver free function: the check
+  after `uniform_set_free` hung inside `malloc` on a cycled free list. All 28 sites removed.
+- **deko3d tile-height mismatch for short images (heights 6-8 rows, small 3D depths).** The layout
+  picks a tile height from 1.5x the height, then shrinks it to fit each level when sizing storage,
+  but image views (copies, blits, render targets) only shrink it for `mipLevelOffset != 0`. Mip 0
+  of an 800x6 RGBA8 texture was copied with 2-GOB tiles into 1-GOB storage: ~51 KB written into a
+  25.6 KB image. Found by guard pages after every block. Worked around in `texture_create` by
+  passing the already-shrunk size with `DkImageFlags_CustomTileSize`, so every path agrees.
+
+Also fixed on the way: `submit_count` was never incremented after the trace removal (every deferred
+free was retained: 2 buffers leaked per frame until `dkMemBlockCreate` failed); deferred frees drain
+the queue before destroying; command/push/descriptor arenas are deferred; `fence_wait` no longer
+reports success on a timeout; uploads and image copies are clipped to their mips; dynamic buffer
+slices are 256-byte aligned (UBO binds); command buffers grow through `cbAddMem`; depth-only passes
+bind zero colour targets.
+
+Debugging lessons: check `atmosphere/crash_reports` first; keep an ELF with symbols for every flashed
+build; instrumentation that allocates or slows frames moves heap corruption around instead of
+exposing it, so put the check where it walks the allocator and log the checkpoint before it.
+
+## 28. Last Pod Home renders correctly: the rendering fixes behind it
+
+Found by reading pixels back per render pass (a 3x3 grid per pass, compared against a PC reference
+rendered with `--write-movie` from the same project under the mobile renderer), then by GPU timestamps.
+
+- **Exit crash in the homebrew loader (2001-0106)**: `DisplayServerSwitch` had no destructor, so the
+  rendering device, the context and every memblock were still mapped at exit. Now torn down; the
+  driver's destructor also releases its deferred frees.
+- **Tonemap sampled Godot's default white texture**: the baker classified `uniform SAMPLER_FORMAT x;`
+  (a macro type) as a uniform buffer, so texture slots were handed out twice and `glow_map` (bound to
+  the white default) landed on `source_color`. Type macros are now expanded before classification.
+- **Specialization constants were never implemented**: the baker dropped them to their defaults
+  (tonemap fell through to AgX, scene features all off). They now read a std140 block at slot 15 the
+  driver fills per pipeline, with a set-mask so unset constants keep their declared defaults.
+- **Every render pass flipped Y**: the installed deko3d (libnx 4.12) maps clip-space +Y up with an
+  upper-left origin, Godot assumes Vulkan's +Y down. Newer deko3d has `DkDeviceFlags_YAxisPointsDown`;
+  a negative-height viewport breaks deko3d's viewport clip rect. The baker wraps every vertex shader's
+  `main` and negates `gl_Position.y`. Flipped winding had culled the floor, flipped shadow maps had put
+  most of the scene in shadow. The splash's Switch-only blit flip is gone.
+- **Viewport/scissor reset before every indexed draw** drew each shadow-atlas region over the whole atlas.
+- **Shadow compare emulation used LESS_OR_EQUAL**; Godot's shadow samplers are `COMPARE_OP_GREATER`
+  (reversed Z). Hardware compare is disabled on samplers since the shader compares.
+- **Render passes**: only the current subpass's colour/depth references are bound, clears go per
+  attachment with a full-frame scissor, MSAA is resolved per subpass, `command_next_render_subpass`
+  exists. Image types now follow the texture (2DMS/2DMSArray/2DArray/CubemapArray/1DArray: a plain 2D
+  type keeps one layer and one sample). Slices bind at their base mip/layer as render targets;
+  `RenderingDevice` already passes absolute subresources for copies and clears. Sampled descriptors
+  expose all mips and layers.
+- **deko3d tile-height mismatch** (short images) and **double construction/destruction** of every
+  `PagedAllocator` object: see §27.
+- **Uninitialised render targets** showed junk for a frame after the splash: new textures are zeroed.
+- **Descriptors**: one image pool per command buffer and one global, deduplicated sampler pool, bound
+  once per recording; per-draw full barriers are gone. Frees are gated on per-submission fences.
+- **Triple-buffered swapchain** (libnx supports it; the "must be 2" note was wrong).
+
+Performance (handheld): GPU timestamps tick at 614.4 MHz (`ticks * 625 / 384`). Desktop defaults
+(soft shadows, 0.77 scale) cost ~56 ms of GPU per frame (12-15 fps). With
+`soft_shadow_filter_quality.switch=0` and a Switch-only `scaling_3d_scale = 0.5` the game holds 30 fps
+(GPU ~30 ms: 3D pass 19.5 ms at 640x360, ~9.5 ms of full-resolution tonemap/canvas/blit). The `mobile`
+feature tag must not be declared: several `.mobile` overrides change generated shader code, which the
+editor bakes without them, so the console would ask for shaders that were never baked.
+
+Open: shader-side GPU cost (fp16, runtime spec-constant branches, hardware shadow compare), the
+1280x720 post/canvas chain, and the timing instrumentation (to be gated or removed).
+
+## 29. Performance: light data in uniform buffers, the system's resolution, results
+
+- **Read-only light/probe/decal arrays become uniform buffers.** The compiler turns storage-buffer reads
+  into uncached global loads; uniform buffers go through the constant cache. `dksh_bake.py` promotes the
+  `OmniLights`, `SpotLights`, `AreaLights`, `ReflectionProbeData` and `Decals` blocks when std140 lays
+  them out exactly as std430 (computed, with scalar `pad[N]` arrays rewritten to vectors only when both
+  layouts stay identical), sized to 64 KiB (292 lights per type: Godot refills these arrays with the
+  culled, visible entries every frame). The slot carries `PROMOTED_SLOT_FLAG` (0x10000) so the driver
+  binds the storage buffer as a uniform buffer; the container format is unchanged. Large arrays (global
+  shader parameters, instance data) stay storage buffers. 3D pass docked 1080p: 17.4 -> 13.4 ms.
+- **The render resolution follows the system** (`appletGetDefaultDisplayResolution`: dock and, docked,
+  the TV output setting), polled every 30 frames. A change sets the surface size (the driver's acquire
+  then reports `resize_required`, `swap_chain_resize` sets the native window dimensions) and calls the
+  engine's rect-changed callback. Previously 1920x1080 docked was hard-coded, and the boot presenter was
+  silently re-created (a second, idle deko3d device) right after the renderer took the window.
+- **Measured (Last Pod Home, scale 0.5, hard shadows)**: docked 1080p 23 ms GPU (30 fps), docked 720p
+  11.2 ms (60 fps), docked 480p 5.3 ms (60 fps), handheld 720p 30 fps (lower GPU clock).
+- **`--switch-gpu-timing`** (add it to `args.txt`) turns on GPU timestamps per command buffer and render
+  pass, reported every 120 frames. Off by default; timestamps tick at 614.4 MHz.
+
+Open: 1080p docked and handheld at 60 fps (full-resolution tonemap/canvas/blit chain, shader-side cost:
+fp16, runtime spec-constant branches, hardware shadow compare); the two `TonemapMobile` SUBPASS
+variants; audio/input (P7).

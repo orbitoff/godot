@@ -43,6 +43,7 @@ int32_t switch_glue_applet_type(void);
 int32_t switch_glue_applet_is_normal(void);
 int32_t switch_glue_applet_main_loop(void);
 int32_t switch_glue_operation_mode(void);
+int32_t switch_glue_default_resolution(uint32_t *r_width, uint32_t *r_height);
 uint32_t switch_glue_hos_version(void);
 
 int32_t switch_glue_socket_init(void);

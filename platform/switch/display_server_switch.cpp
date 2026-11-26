@@ -74,8 +74,8 @@ Error DisplayServerSwitch::_create_rendering_device() {
 
 	Deko3DSurfaceData surface_data;
 	surface_data.window = switch_glue_get_default_window();
-	surface_data.width = (uint32_t)presenter.get_size().width;
-	surface_data.height = (uint32_t)presenter.get_size().height;
+	surface_data.width = (uint32_t)screen_size.width;
+	surface_data.height = (uint32_t)screen_size.height;
 	err = rendering_context->window_create(DisplayServerEnums::MAIN_WINDOW_ID, &surface_data);
 	if (err != OK) {
 		return err;
@@ -120,16 +120,35 @@ void DisplayServerSwitch::_dispatch_input_event(const Ref<InputEvent> &p_event) 
 }
 
 void DisplayServerSwitch::_update_screen_size() {
+	// The system's resolution changes with the dock and the TV setting; an IPC call every frame is not
+	// needed to notice that within half a second.
 	const int mode = switch_glue_operation_mode();
-	if (mode == operation_mode && presenter.is_initialized()) {
+	const bool first = operation_mode < 0;
+	if (mode == operation_mode && resolution_poll++ % 30 != 0) {
 		return;
 	}
 	operation_mode = mode;
 
-	// Docked renders 1080p, handheld 720p.
-	const Size2i desired = (mode == 1) ? Size2i(1920, 1080) : Size2i(1280, 720);
-	if (presenter.resize(desired) != OK) {
-		ERR_PRINT("Switch: could not resize the swapchain.");
+	uint32_t width = 0;
+	uint32_t height = 0;
+	if (!switch_glue_default_resolution(&width, &height)) {
+		width = mode == 1 ? 1920 : 1280;
+		height = mode == 1 ? 1080 : 720;
+	}
+	const Size2i desired((int)width, (int)height);
+	if (desired == screen_size && !first) {
+		return;
+	}
+	screen_size = desired;
+
+	if (rendering_context != nullptr) {
+		// The swapchain follows at its next acquire; the engine resizes its root viewport from the callback.
+		rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, width, height);
+		if (rect_changed_callback.is_valid()) {
+			rect_changed_callback.call(Rect2i(Point2i(), screen_size));
+		}
+	} else if (presenter.is_initialized() && presenter.resize(screen_size) != OK) {
+		ERR_PRINT("Switch: could not resize the boot swapchain.");
 	}
 }
 
@@ -145,8 +164,24 @@ DisplayServerSwitch::DisplayServerSwitch() {
 	// Deliberately a colour nothing else in the engine produces, so the screen proves the path.
 	const Color clear_color(0.0f, 0.8f, 0.2f, 1.0f);
 	presenter.set_clear_color(clear_color);
-	print_line(vformat("Switch: clearing the swapchain with (%.2f, %.2f, %.2f, %.2f).", clear_color.r, clear_color.g, clear_color.b, clear_color.a));
 	_update_screen_size();
+}
+
+DisplayServerSwitch::~DisplayServerSwitch() {
+	// Every deko3d memblock stays mapped into the GPU address space until it, and finally the device, is
+	// destroyed. Leaving them at exit makes the homebrew loader fail to reclaim the process memory, which
+	// it reports as a crash (2001-0106) instead of loading the next NRO.
+	if (rendering_device) {
+		rendering_device->screen_free(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(rendering_device);
+		rendering_device = nullptr;
+	}
+	if (rendering_context) {
+		rendering_context->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+	}
+	presenter.finalize();
 }
 
 void DisplayServerSwitch::process_events() {
@@ -165,7 +200,6 @@ void DisplayServerSwitch::swap_buffers() {
 		static bool first_present = true;
 		if (first_present) {
 			first_present = false;
-			print_line("Switch: presenting the first rendered frame.");
 		}
 		rendering_device->swap_buffers(true);
 		return;

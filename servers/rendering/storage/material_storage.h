@@ -73,6 +73,7 @@ public:
 	virtual void shader_embedded_set_lock() = 0;
 	virtual const HashSet<RID> &shader_embedded_set_get() const = 0;
 	virtual void shader_embedded_set_unlock() = 0;
+	virtual LocalVector<RID> shader_get_owned_list() const = 0;
 
 	/* MATERIAL API */
 

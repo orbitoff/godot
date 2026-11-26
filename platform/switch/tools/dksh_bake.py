@@ -13,8 +13,8 @@ compiler and rejects Vulkan-only syntax. Rewrites applied before compiling:
         textures          0..31
         images            0..7
   * `layout(push_constant)` blocks become a uniform buffer in the reserved slot (14).
-  * `layout(constant_id = N)` spec constants lose the qualifier (no specialization support, so the
-    declared default is what gets baked).
+  * `layout(constant_id = N)` spec constants become reads of a uniform block at slot 15 that the
+    driver fills per pipeline; constants the pipeline does not set keep their declared default.
   * Vulkan's separate `uniform texture2D` + `uniform sampler` pairs are merged into combined samplers.
   * 16-bit types and extensions, `buffer` qualifier order, GLSL 460 builtins.
 
@@ -45,6 +45,47 @@ SLOT_LIMITS = {
 }
 
 PUSH_CONSTANT_SLOT = 14
+# Specialization constants are read from a uniform buffer the driver fills per pipeline. The block holds
+# 32 values and a mask of the ones the pipeline set, so an unset constant keeps its declared default.
+SPEC_CONSTANT_SLOT = 15
+SPEC_CONSTANT_COUNT = 32
+SPEC_CONSTANT_BLOCK = "DekoSpecConstants"
+_SPEC_CONSTANT = re.compile(
+    r"layout\s*\(\s*constant_id\s*=\s*(\d+)\s*\)\s*const\s+(bool|int|uint|float)\s+(\w+)\s*=\s*([^;]+);"
+)
+
+
+def rewrite_spec_constants(source):
+    """Turns `layout(constant_id = N) const T name = default;` into reads of the spec-constant block."""
+    declared = False
+
+    def replace(match):
+        nonlocal declared
+        constant_id = int(match.group(1))
+        type_name, name, default = match.group(2), match.group(3), match.group(4).strip()
+        if constant_id >= SPEC_CONSTANT_COUNT:
+            raise RuntimeError("specialization constant %d of '%s' exceeds the %d the driver supports" % (constant_id, name, SPEC_CONSTANT_COUNT))
+        word = "_deko_sc.values[%d][%d]" % (constant_id >> 2, constant_id & 3)
+        if type_name == "bool":
+            value = "(%s != 0u)" % word
+        elif type_name == "int":
+            value = "int(%s)" % word
+        elif type_name == "uint":
+            value = word
+        else:
+            value = "uintBitsToFloat(%s)" % word
+        is_set = "((_deko_sc.mask & %du) != 0u)" % (1 << constant_id)
+        text = "\n#define %s (%s ? %s : %s(%s))\n" % (name, is_set, value, type_name, default)
+        if not declared:
+            declared = True
+            text = (
+                "\nlayout(binding = %d, std140) uniform %s {\n\tuvec4 values[%d];\n\tuint mask;\n} _deko_sc;"
+                % (SPEC_CONSTANT_SLOT, SPEC_CONSTANT_BLOCK, SPEC_CONSTANT_COUNT // 4)
+                + text
+            )
+        return text
+
+    return _SPEC_CONSTANT.sub(replace, source)
 
 _LAYOUT = r"layout\s*\(([^)]*)\)"
 _LAYOUT_BINDING = re.compile(_LAYOUT)
@@ -208,12 +249,14 @@ def merge_samplers(source):
     source = re.sub(r"([(,]\s*)sampler\s+(\w+)(\s*\[[^\]]*\])?", r"\g<1>int \g<2>\g<3>", source)
 
     if shadow_used[0]:
+        # Godot's only comparison samplers are its shadow samplers, all `COMPARE_OP_GREATER` (reversed Z):
+        # a sample passes, i.e. is lit, when the reference depth is greater than the stored one.
         helpers = """
 float deko3d_shadow_proj(sampler2D tex, vec4 coord) {
-	return step(coord.z / coord.w, texture(tex, coord.xy / coord.w).r);
+	return float(coord.z / coord.w > texture(tex, coord.xy / coord.w).r);
 }
 vec4 deko3d_shadow_2d(sampler2D tex, vec3 coord) {
-	return vec4(step(coord.z, texture(tex, coord.xy).r));
+	return vec4(float(coord.z > texture(tex, coord.xy).r));
 }
 """
         # Inserted after the `#version` line so the directive stays first.
@@ -223,9 +266,15 @@ vec4 deko3d_shadow_2d(sampler2D tex, vec3 coord) {
     return source, pairs
 
 
-def _classify(declaration):
+def _classify(declaration, type_macros=None):
     """Classifies the resource declared after a layout qualifier."""
-    if "sampler" in declaration or "texture" in declaration:
+    # A type spelled through a macro (`uniform SAMPLER_FORMAT source_color;`) is classified by what the
+    # macro expands to; otherwise a texture would be taken for a uniform block and share a slot.
+    if type_macros:
+        for token in re.findall(r"\b[A-Z_][A-Z0-9_]*\b", declaration):
+            if token in type_macros:
+                declaration = declaration + " " + " ".join(type_macros[token])
+    if "sampler" in declaration or "texture" in declaration or "subpassInput" in declaration:
         return "texture"
     if re.search(r"\bimage\w*\b", declaration):
         return "image"
@@ -236,9 +285,190 @@ def _classify(declaration):
     return None
 
 
+
+# Read-only storage blocks the scene shaders index per light/probe/decal. Godot refills them every frame
+# with only the culled, visible entries, so the first 64 KiB (a uniform buffer's limit) is always enough.
+# The compiler turns storage-buffer reads into uncached global loads (hundreds of cycles each), while
+# uniform buffers go through the constant cache.
+PROMOTED_BLOCKS = ("OmniLights", "SpotLights", "AreaLights", "ReflectionProbeData", "Decals")
+UNIFORM_BLOCK_MAX_SIZE = 65536
+PROMOTED_SLOT_FLAG = 0x10000
+_SCALAR_TYPES = {"float": 4, "int": 4, "uint": 4, "bool": 4}
+_VECTOR = re.compile(r"^(b|i|u)?vec([234])$")
+_MATRIX = re.compile(r"^mat([234])(?:x([234]))?$")
+_STRUCT = re.compile(r"\bstruct\s+(\w+)\s*\{([^{}]*)\}\s*;")
+_PROMOTE = re.compile(
+    r"layout\s*\(([^)]*)\)\s*((?:(?:restrict|readonly|coherent|volatile)\s+)*)buffer\s+(\w+)\s*\{([^{}]*)\}\s*(\w+)\s*;"
+)
+_PADDING = re.compile(r"\b(float|int|uint)\s+(pad\w*)\s*\[\s*([234])\s*\]")
+
+
+def _round(value, align):
+    return (value + align - 1) // align * align
+
+
+def _members(body):
+    """Parses `type name;` / `type name[N];` / `type name[];` declarations, or None if a size is not literal."""
+    members = []
+    for statement in body.split(";"):
+        statement = re.sub(r"//[^\n]*", "", statement)
+        words = [w for w in statement.split() if w not in ("highp", "mediump", "lowp", "precise", "restrict", "readonly")]
+        if len(words) < 2:
+            continue
+        type_name, declarator = words[0], "".join(words[1:])
+        array = None
+        if "[" in declarator:
+            name, rest = declarator.split("[", 1)
+            size = rest.split("]", 1)[0].strip()
+            if size == "":
+                array = 0
+            elif size.isdigit():
+                array = int(size)
+            else:
+                return None
+        else:
+            name = declarator
+        members.append((type_name, name, array))
+    return members
+
+
+def _layout(type_name, structs, rule):
+    """(size, align, leaves) of one value, leaves being the (offset, bytes) of every scalar in it."""
+    if type_name in _SCALAR_TYPES:
+        return 4, 4, [(0, 4)]
+    vector = _VECTOR.match(type_name)
+    if vector:
+        n = int(vector.group(2))
+        return 4 * n, {2: 8, 3: 16, 4: 16}[n], [(4 * i, 4) for i in range(n)]
+    matrix = _MATRIX.match(type_name)
+    if matrix:
+        columns = int(matrix.group(1))
+        rows = int(matrix.group(2) or matrix.group(1))
+        column_align = {2: 8, 3: 16, 4: 16}[rows]
+        if rule == "std140":
+            column_align = max(column_align, 16)
+        leaves = [(c * column_align + 4 * r, 4) for c in range(columns) for r in range(rows)]
+        return column_align * columns, column_align, leaves
+    if type_name in structs:
+        offset, align, leaves = 0, 4, []
+        for member_type, _, array in structs[type_name]:
+            size, member_align, member_leaves = _member_layout(member_type, array, structs, rule)
+            offset = _round(offset, member_align)
+            leaves += [(offset + o, b) for o, b in member_leaves]
+            offset += size
+            align = max(align, member_align)
+        if rule == "std140":
+            align = _round(align, 16)
+        return _round(offset, align), align, leaves
+    raise KeyError(type_name)
+
+
+def _member_layout(type_name, array, structs, rule):
+    size, align, leaves = _layout(type_name, structs, rule)
+    if array is None:
+        return size, align, leaves
+    if rule == "std140":
+        align = _round(align, 16)
+    stride = _round(size, align)
+    count = max(array, 1)
+    return stride * count, align, [(i * stride + o, b) for i in range(count) for o, b in leaves]
+
+
+def _padding_as_vectors(members):
+    """`float pad[2]` -> `vec2 pad`: arrays only ever used as padding, which std140 would stride by 16 bytes."""
+    out = []
+    for type_name, name, array in members:
+        if name.startswith("pad") and type_name in ("float", "int", "uint") and array in (2, 3, 4):
+            out.append(("%svec%d" % ({"float": "", "int": "i", "uint": "u"}[type_name], array), name, None))
+        else:
+            out.append((type_name, name, array))
+    return out
+
+
+def promote_readonly_buffers(source, stage):
+    """Turns the PROMOTED_BLOCKS into uniform blocks wherever std140 lays them out exactly as std430 did.
+
+    Returns the source and the `(set token, binding)` of each promoted block, so the driver binds those with
+    the uniform-buffer call. A struct whose padding arrays have to become vectors is rewritten as well, which
+    is only done when that changes neither layout.
+    """
+    if stage == "comp":
+        return source, set()  # Compute has six native uniform-buffer slots; not worth spending them here.
+    structs = {}
+    for match in _STRUCT.finditer(source):
+        members = _members(match.group(2))
+        if members is not None and match.group(1) not in structs:
+            structs[match.group(1)] = members
+    candidate = {name: _padding_as_vectors(fields) for name, fields in structs.items()}
+
+    promoted = set()
+    rewritten_structs = set()
+
+    def try_promote(match):
+        qualifier, memory, block, body, instance = match.groups()
+        if block not in PROMOTED_BLOCKS or "readonly" not in memory or _SET_BINDING.search(qualifier) is None:
+            return match.group(0)
+        members = _members(body)
+        if not members or len(members) != 1 or members[0][2] != 0:
+            return match.group(0)
+        element_type, element_name, _ = members[0]
+        try:
+            std430 = _member_layout(element_type, 1, structs, "std430")
+            same430 = _member_layout(element_type, 1, candidate, "std430")
+            std140 = _member_layout(element_type, 1, candidate, "std140")
+        except KeyError:
+            return match.group(0)
+        if not (std430 == same430 == std140):
+            return match.group(0)
+        if element_type in structs and candidate[element_type] != structs[element_type]:
+            rewritten_structs.add(element_type)
+        set_token = _SET_BINDING.search(qualifier).group(1)
+        binding = re.search(r"\bbinding\s*=\s*(\d+)", qualifier)
+        promoted.add((set_token, int(binding.group(1)) if binding else 0))
+        new_qualifier = re.sub(r"\bstd430\b", "std140", qualifier)
+        if "std140" not in new_qualifier:
+            new_qualifier += ", std140"
+        count = max(1, UNIFORM_BLOCK_MAX_SIZE // std430[0])
+        return "layout(%s) uniform %s {\n\t%s %s[%d];\n} %s;" % (new_qualifier, block, element_type, element_name, count, instance)
+
+    source = _PROMOTE.sub(try_promote, source)
+
+    def rewrite_struct(match):
+        if match.group(1) not in rewritten_structs:
+            return match.group(0)
+        body = _PADDING.sub(
+            lambda m: "%svec%s %s" % ({"float": "", "int": "i", "uint": "u"}[m.group(1)], m.group(3), m.group(2)), match.group(2)
+        )
+        return "struct %s {%s};" % (match.group(1), body)
+
+    source = _STRUCT.sub(rewrite_struct, source)
+    return source, promoted
+
+
+_MAIN_DECLARATION = re.compile(r"\bvoid\s+main\s*\(\s*(?:void)?\s*\)")
+
+
+def flip_vertex_y(source):
+    """Makes a vertex shader produce Vulkan's clip-space Y.
+
+    Godot's shaders and matrices assume Vulkan, where clip-space Y = -1 is the top row. deko3d with an
+    upper-left origin maps +Y to the top instead, so every render target would come out upside down:
+    each pass inverting the previous one, mirrored triangles culled as back faces, and shadow maps
+    sampled the other way up. Negating Y once, after the shader's own `main` (which may return early),
+    restores Vulkan's mapping, winding included.
+    """
+    if _MAIN_DECLARATION.search(source) is None:
+        return source
+    source = _MAIN_DECLARATION.sub("void _deko_main()", source, count=1)
+    return source + "\nvoid main() {\n\t_deko_main();\n\tgl_Position.y = -gl_Position.y;\n}\n"
+
+
 def flatten(source, stage):
     """Rewrites Vulkan GLSL into the flat-binding GLSL that `uam` accepts."""
     source = re.sub(r"#version\s+450", "#version 460", source)
+    source = rewrite_spec_constants(source)
+    if stage == "vert":
+        source = flip_vertex_y(source)
     source = source.replace("gl_VertexIndex", "gl_VertexID")
     source = source.replace("gl_InstanceIndex", "gl_InstanceID")
     # Multiview is never used on a single-screen device, but its variants still have to bake to fill their
@@ -321,6 +551,12 @@ def flatten(source, stage):
 
 
 
+    source, promoted_buffers = promote_readonly_buffers(source, stage)
+
+    type_macros = {}
+    for macro in re.finditer(r"^[ 	]*#define[ 	]+(\w+)[ 	]+(\w+)[ 	]*$", source, flags=re.MULTILINE):
+        type_macros.setdefault(macro.group(1), []).append(macro.group(2))
+
     def replace_layout(match):
         qualifier = match.group(1)
 
@@ -331,12 +567,16 @@ def flatten(source, stage):
         tail = source[match.end() : match.end() + 200]
         declaration = tail.split(";", 1)[0]
 
+        if SPEC_CONSTANT_BLOCK in declaration:
+            # The driver's own block: its slot is fixed, not taken from a descriptor set.
+            return "layout(%s)" % qualifier
+
         if "std430" in qualifier and "buffer" in declaration and _SET_BINDING.search(qualifier) is None:
             # Already a std430 storage block (a converted push-constant block): leave its binding.
             return "layout(%s)" % qualifier
 
         set_match = _SET_BINDING.search(qualifier)
-        resource = _classify(declaration)
+        resource = _classify(declaration, type_macros)
         binding = re.search(r"\bbinding\s*=\s*(\d+)", qualifier)
         # Blit and a few internal shaders declare a binding without a set, which means set 0.
         set_token = set_match.group(1) if set_match else ("0" if binding else None)
@@ -361,7 +601,11 @@ def flatten(source, stage):
         if words and words[-1].isidentifier():
             declared[words[-1]] = (set_index, binding_value)
 
-        binding_map["%d:%d" % (set_index, binding_value)] = slot
+        flag = 0
+        if resource == "ubo" and any(resolve_set(t) == set_index and b == binding_value for t, b in promoted_buffers):
+            # A storage buffer promoted to a uniform block: the driver binds it with the uniform-buffer call.
+            flag = PROMOTED_SLOT_FLAG
+        binding_map["%d:%d" % (set_index, binding_value)] = slot | flag
         if slot not in binding_map.setdefault(resource, []):
             binding_map[resource].append(slot)
 

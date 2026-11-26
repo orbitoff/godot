@@ -100,6 +100,7 @@ protected:
 	virtual Node *_customize_scene(Node *p_root, const String &p_path) override;
 	virtual uint64_t _get_customization_configuration_hash() const override;
 	virtual void _customize_shader_version(ShaderRD *p_shader, RID p_version);
+	void _bake_remaining_shader_versions();
 	void _process_work_item(WorkItem p_work_item);
 
 public:

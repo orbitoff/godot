@@ -2427,6 +2427,10 @@ void MaterialStorage::shader_embedded_set_unlock() {
 	embedded_set_mutex.unlock();
 }
 
+LocalVector<RID> MaterialStorage::shader_get_owned_list() const {
+	return shader_owner.get_owned_list();
+}
+
 /* MATERIAL API */
 
 void MaterialStorage::_material_uniform_set_erased(void *p_material) {

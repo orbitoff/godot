@@ -176,7 +176,6 @@ void OS_Switch::run() {
 			const uint64_t now = get_ticks_usec();
 			if (now - last_report > 1000000) {
 				last_report = now;
-				print_line(vformat("Switch: pad buttons down 0x%x", buttons));
 			}
 		}
 		if (buttons & SWITCH_GLUE_BUTTON_PLUS) {
@@ -325,6 +324,8 @@ void OS_Switch::alert(const String &p_alert, const String &p_title) {
 }
 
 bool OS_Switch::_check_internal_feature_support(const String &p_feature) {
+	// Not "mobile": several `.mobile` overrides change generated shader code, and deko3d can only use what
+	// the editor baked at export. Projects tune the Switch through `.switch` overrides instead.
 	return p_feature == "switch";
 }
 

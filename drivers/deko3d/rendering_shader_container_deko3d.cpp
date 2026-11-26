@@ -138,9 +138,21 @@ bool RenderingShaderContainerDeko3D::_set_code_from_source(const String &p_shade
 	arguments.push_back(tool_path);
 	arguments.push_back(manifest_path);
 
+	// The baker runs many variants in parallel, and spawning that many children can fail transiently
+	// (`create_process` returns ERR_CANT_FORK). Retry before giving up: a lost variant cannot be filled
+	// in at runtime, so a single failure means a missing pipeline on the console.
 	int exit_code = -1;
 	String output;
-	const Error exec_error = OS::get_singleton()->execute("python", arguments, &output, &exit_code, true);
+	Error exec_error = OK;
+	for (int attempt = 0; attempt < 4; attempt++) {
+		exit_code = -1;
+		output = String();
+		exec_error = OS::get_singleton()->execute("python", arguments, &output, &exit_code, true);
+		if (exec_error == OK) {
+			break;
+		}
+		OS::get_singleton()->delay_usec(100000);
+	}
 	ERR_FAIL_COND_V_MSG(exec_error != OK, false, "Switch: could not run the deko3d shader baker (is `python` in PATH?).");
 	if (exit_code != 0) {
 		ERR_PRINT(output);
@@ -177,18 +189,6 @@ bool RenderingShaderContainerDeko3D::_set_code_from_source(const String &p_shade
 		}
 	}
 
-	{
-		String ids;
-		for (const Shader &shader : shaders) {
-			ids += vformat("%d(%d) ", (int)shader.shader_stage, (int)(shader.code_compressed_bytes.is_empty() ? 0 : shader.code_compressed_bytes.size()));
-		}
-		String srcs;
-		for (int i = 0; i < p_stage_sources.size(); i++) {
-			srcs += itos(p_stage_sources[i].length()) + " ";
-		}
-		const bool uses_attribs = p_stage_sources.size() > 0 && p_stage_sources[0].contains("#define USE_ATTRIBUTES");
-		print_line(vformat("Switch bake: '%s' attribs=%d stages=[%s]", p_shader_name, (int)uses_attribs, ids.strip_edges()));
-	}
 	return true;
 #endif
 }

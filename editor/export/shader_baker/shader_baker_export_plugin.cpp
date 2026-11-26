@@ -186,6 +186,10 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 		return;
 	}
 
+	// Materials embedded in scenes, and shaders reachable only from scripts, never pass through
+	// `_customize_resource()`, so sweep everything the editor has compiled during this export.
+	_bake_remaining_shader_versions();
+
 	// Run a progress bar that waits for all shader baking tasks to finish.
 	bool progress_active = true;
 	EditorProgress editor_progress("baking_shaders", TTR("Baking shaders"), tasks_total);
@@ -272,6 +276,23 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 	shader_group_items.clear();
 
 	_cleanup_container_format();
+}
+
+void ShaderBakerExportPlugin::_bake_remaining_shader_versions() {
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+
+	for (const RID &shader_rid : material_storage->shader_get_owned_list()) {
+		RendererRD::MaterialStorage::ShaderData *shader_data = material_storage->shader_get_data(shader_rid);
+		if (shader_data == nullptr) {
+			continue;
+		}
+
+		Pair<ShaderRD *, RID> shader_version_pair = shader_data->get_native_shader_and_version();
+		if (shader_version_pair.first != nullptr) {
+			_customize_shader_version(shader_version_pair.first, shader_version_pair.second);
+		}
+	}
 }
 
 Ref<Resource> ShaderBakerExportPlugin::_customize_resource(const Ref<Resource> &p_resource, const String &p_path) {

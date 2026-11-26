@@ -65,6 +65,19 @@ int32_t switch_glue_operation_mode(void) {
 	return (int32_t)appletGetOperationMode();
 }
 
+int32_t switch_glue_default_resolution(uint32_t *r_width, uint32_t *r_height) {
+	// What the system wants applications to render at: follows docked/handheld and, docked, the TV output
+	// resolution setting.
+	s32 width = 0;
+	s32 height = 0;
+	if (R_FAILED(appletGetDefaultDisplayResolution(&width, &height)) || width <= 0 || height <= 0) {
+		return 0;
+	}
+	*r_width = (uint32_t)width;
+	*r_height = (uint32_t)height;
+	return 1;
+}
+
 uint32_t switch_glue_hos_version(void) {
 	return hosversionGet();
 }

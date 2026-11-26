@@ -480,6 +480,7 @@ public:
 	virtual void shader_embedded_set_lock() override;
 	virtual const HashSet<RID> &shader_embedded_set_get() const override;
 	virtual void shader_embedded_set_unlock() override;
+	virtual LocalVector<RID> shader_get_owned_list() const override;
 
 	/* MATERIAL API */
 

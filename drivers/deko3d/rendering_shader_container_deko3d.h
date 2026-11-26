@@ -45,6 +45,8 @@ public:
 
 	// Marks a stage payload as a deko3d shader binary.
 	static constexpr uint32_t DKSH_MAGIC = 0x48534B44; // "DKSH"
+	// Set on a slot by the baker when it promoted a read-only storage buffer to a uniform block.
+	static constexpr uint32_t PROMOTED_SLOT_FLAG = 0x10000;
 
 	// deko3d has no descriptor sets: the baker flattens `layout(set, binding)` into one slot space per
 	// resource class, and the driver must bind to those same slots.

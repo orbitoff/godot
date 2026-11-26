@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/hash_map.h"
 #include "rendering_context_driver_deko3d.h"
 #include "rendering_shader_container_deko3d.h"
 
@@ -71,8 +72,17 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 
 		// `p_force_2d` is used when binding a single face/layer as a render target: deko3d wants a 2D view
 		// there, while sampling a cubemap needs the cubemap view.
+		// deko3d type the image was laid out with, and the type a slice is seen as (None: the image's own).
+		DkImageType image_type = DkImageType_2D;
+		DkImageType slice_view_type = DkImageType_None;
+		bool is_layered() const {
+			return image_type == DkImageType_1DArray || image_type == DkImageType_2DArray || image_type == DkImageType_2DMSArray ||
+					image_type == DkImageType_Cubemap || image_type == DkImageType_CubemapArray;
+		}
+		// One mip and one layer of the texture (slice offsets applied), for render targets and copies.
 		DkImageView *view_get(uint32_t p_mipmap, uint32_t p_layer, bool p_force_2d = false);
-		DkImageView *view_get_all_layers(uint32_t p_mipmap);
+		// Every mip and layer the texture (or slice) exposes, for shader sampling.
+		DkImageView *view_get_sampled();
 	};
 
 	struct SamplerInfo {
@@ -120,9 +130,9 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		uint32_t width = 0;
 		uint32_t height = 0;
 		DataFormat format = DATA_FORMAT_R8G8B8A8_UNORM;
-		// Must match the native window's buffer count (every devkitPro sample uses 2);
-		// dkSwapchainCreate fails with "initialization failure" on a mismatch.
-		static constexpr uint32_t IMAGE_COUNT = 2;
+		// Three images: with two, the CPU cannot start recording a frame until the previous one is on screen,
+		// so CPU and GPU time add up instead of overlapping. The native window supports triple buffering.
+		static constexpr uint32_t IMAGE_COUNT = 3;
 		DkImageLayout image_layout = {};
 		DkMemBlock image_memory[IMAGE_COUNT] = {};
 		DkImage images[IMAGE_COUNT] = {};
@@ -166,7 +176,22 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		// False when the shader container had no code for this pipeline's stages, which happens for a
 		// variant the export did not bake: drawing with it faults the GPU, so the draw is skipped.
 		bool has_shaders = false;
+		// Uniform buffer the baker reads specialization constants from (slot 15): 32 values, then the mask of
+		// the ones this pipeline sets. Null when the pipeline sets none, so the shared zero block is bound.
+		DkMemBlock spec_memblock = nullptr;
 	};
+	static constexpr uint32_t SPEC_CONSTANT_SLOT = 15;
+	static constexpr uint32_t SPEC_CONSTANT_COUNT = 32;
+	static constexpr uint32_t SPEC_CONSTANT_BLOCK_SIZE = 0x100;
+	DkMemBlock spec_zero_memblock = nullptr;
+	// Every distinct sampler descriptor gets a permanent index in one pool (texture handles carry a 12-bit
+	// sampler index). Godot uses few distinct samplers, so draws never rewrite sampler descriptors.
+	static constexpr uint32_t SAMPLER_POOL_SIZE = 4096;
+	DkMemBlock sampler_pool_memblock = nullptr;
+	uint32_t sampler_pool_count = 0;
+	HashMap<uint64_t, uint32_t> sampler_pool_lookup;
+	bool sampler_pool_grew = false;
+	uint32_t _sampler_pool_index(const void *p_descriptor);
 
 	struct UniformSetInfo {
 		ShaderID shader;
@@ -196,12 +221,25 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	};
 
 	struct CommandBufferInfo {
-		LocalVector<String> ops;
+		RenderingDeviceDriverDeko3D *owner = nullptr;
 		DkCmdBuf cmd_buf = nullptr;
 		DkMemBlock memblock = nullptr;
+		uint32_t timestamp_start = UINT32_MAX;
+		uint32_t pass_timestamp_start = UINT32_MAX;
+		int32_t pass_ordinal = -1;
+		struct PassSpan {
+			uint32_t start = 0;
+			uint32_t end = 0;
+			int32_t pass = 0;
+		};
+		LocalVector<PassSpan> pass_spans; // Recorded here, given a submission index when submitted.
+		// Chunks appended on demand while recording, so a busy frame is not bounded by one block.
+		LocalVector<DkMemBlock> extra_memblocks;
 		CommandPoolID pool;
 		bool is_compute = false;
 		FramebufferInfo *current_framebuffer = nullptr;
+		RenderPassInfo *current_render_pass = nullptr;
+		uint32_t current_subpass = 0;
 		PipelineInfo *current_pipeline = nullptr;
 		// Uniform sets referenced by the next draw. Their descriptors are materialised into a fresh table
 		// at draw time, because Godot may issue consecutive draws without rebinding the pipeline.
@@ -223,6 +261,10 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		uint8_t *descriptor_cpu_addr = nullptr;
 		uint32_t descriptor_offset = 0;
 		bool descriptors_bound = false;
+		// The image pool (this buffer's arena) and the global sampler pool are bound once per recording.
+		bool descriptor_pools_bound = false;
+		uint32_t descriptor_table_base = 0; // First image index of the current draw's table.
+		uint16_t slot_samplers[32] = {};
 	};
 
 	struct FenceInfo {
@@ -231,8 +273,6 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	};
 
 	RenderingContextDriverDeko3D *context_driver = nullptr;
-	// Command buffer currently being recorded, so every call can be logged against it.
-	CommandBufferInfo *current_cmd = nullptr;
 	DkDevice device = nullptr;
 	DkQueue queue = nullptr;
 
@@ -253,17 +293,10 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	uint32_t frame_count = 1;
 	uint64_t frames_drawn = 0;
 
-	// Startup trace: prints the first few driver calls so a fault can be attributed to the call that was
-	// in progress when the process died (there is no way to get a backtrace from the console).
-	void _trace_call(const char *p_name);
-	void _record_op(CommandBufferInfo *p_cmd, const String &p_op);
 	// A GPU fault puts the queue in a permanent error state; every later flush throws.
 	bool queue_in_error_state = false;
 	void _check_queue_error();
-	uint32_t trace_budget = 600;
-	uint32_t upload_trace_budget = 512;
-	uint32_t clear_trace_budget = 12;
-	uint32_t submit_count = 0;
+	uint64_t submit_count = 0;
 	uint32_t present_count = 0;
 	uint32_t segment_count = 0;
 
@@ -286,9 +319,46 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	// otherwise hands the GPU unmapped memory, which it reports as a queue-wide timeout.
 	struct DeferredFree {
 		DkMemBlock block = nullptr;
-		uint32_t submit = 0;
+		uint64_t submit = 0;
 	};
 	LocalVector<DeferredFree> deferred_frees;
+	// One fence per submission, so memory is released once the submission that could still use it has
+	// completed, without stalling the CPU on the whole queue.
+	static constexpr uint32_t SUBMIT_FENCE_COUNT = 64;
+	struct SubmitFence {
+		uint64_t submit = UINT64_MAX;
+		DkFence fence = {};
+	};
+	SubmitFence submit_fences[SUBMIT_FENCE_COUNT];
+	uint64_t completed_submits = 0; // Every submission below this index has completed.
+	void _poll_completed_submits();
+	// Frame timing, reported periodically: how long the CPU waited on the GPU.
+	// `--switch-gpu-timing`: GPU timestamps around every command buffer and render pass, reported every 120 frames.
+	bool gpu_timing = false;
+	uint64_t timing_frame_start_usec = 0;
+	uint64_t timing_gpu_wait_usec = 0;
+	uint64_t timing_acquire_usec = 0;
+	uint32_t timing_frames = 0;
+	// GPU timestamps written at the start and end of every command buffer, read once their submission has
+	// completed: the sum is the time the GPU spent executing work.
+	static constexpr uint32_t TIMESTAMP_SLOTS = 4096;
+	DkMemBlock timestamp_memblock = nullptr;
+	uint32_t timestamp_next = 0;
+	struct TimestampSpan {
+		uint64_t submit = 0;
+		uint32_t start = 0;
+		uint32_t end = 0;
+		int32_t pass = -1; // Ordinal of the render pass within its frame, or -1 for a whole command buffer.
+	};
+	LocalVector<TimestampSpan> timestamp_pending;
+	uint64_t timing_gpu_busy_ns = 0;
+	// Per render pass, by its ordinal in the frame: GPU time and a description of the target.
+	static constexpr uint32_t TIMED_PASSES = 64;
+	uint64_t timing_pass_ns[TIMED_PASSES] = {};
+	String timing_pass_label[TIMED_PASSES];
+	uint32_t timing_pass_ordinal = 0;
+	uint32_t _timestamp_write(DkCmdBuf p_cmd_buf);
+	void _collect_timestamps();
 	// Command buffer used only by `--switch-present-magenta`: it clears the swapchain image without
 	// going through the engine's render passes, so presentation can be tested on its own.
 	// Fence of the last submission, waited on before the next image is acquired: with only two swapchain
@@ -307,10 +377,15 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	uint32_t _flat_slot(const ShaderInfo *p_shader, uint32_t p_set, uint32_t p_binding);
 
 	void _texture_free(TextureInfo *p_texture);
+	DkImageView *_attachment_view(FramebufferInfo *p_framebuffer, uint32_t p_attachment);
+	void _bind_subpass_targets(CommandBufferInfo *p_cmd);
+	void _resolve_subpass(CommandBufferInfo *p_cmd);
+	DkMemBlock _spec_constants_create(VectorView<PipelineSpecializationConstant> p_constants);
+	void _bind_spec_constants(CommandBufferInfo *p_cmd, PipelineInfo *p_pipeline, bool p_compute);
+	static void _cmd_buf_add_memory(void *p_userdata, DkCmdBuf p_cmd_buf, size_t p_min_size);
 
 public:
 	RenderingDeviceDriverDeko3D(RenderingContextDriverDeko3D *p_context_driver);
-	void _copy_selftest();
 	virtual ~RenderingDeviceDriverDeko3D() override;
 
 	virtual Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override;
@@ -436,7 +511,7 @@ public:
 	virtual void render_pass_free(RenderPassID p_render_pass) override;
 	virtual void command_begin_render_pass(CommandBufferID p_cmd_buffer, RenderPassID p_render_pass, FramebufferID p_framebuffer, CommandBufferType p_cmd_buffer_type, const Rect2i &p_rect, VectorView<RenderPassClearValue> p_clear_values) override;
 	virtual void command_end_render_pass(CommandBufferID p_cmd_buffer) override;
-	virtual void command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) override {}
+	virtual void command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) override;
 	virtual void command_render_set_viewport(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_viewports) override;
 	virtual void command_render_set_scissor(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_scissors) override;
 	virtual void command_render_clear_attachments(CommandBufferID p_cmd_buffer, VectorView<AttachmentClear> p_attachment_clears, VectorView<Rect2i> p_rects) override;
