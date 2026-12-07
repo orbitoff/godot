@@ -30,6 +30,8 @@
 
 #include "rendering_context_driver_deko3d.h"
 
+#include "core/os/os.h"
+
 #include <cstdlib>
 #include <cstring>
 
@@ -93,6 +95,22 @@ Error RenderingContextDriverDeko3D::initialize() {
 	// deko3d defaults to 1 KB of scratch per warp; a shader that needs more than the queue provides hangs
 	// the GPU with a timeout instead of failing, so the whole 64 KB the hardware allows is reserved.
 	queue_maker.perWarpScratchMemorySize = 64 * 1024;
+	// Experiment switch: `--switch-scratch-per-warp=N` (bytes, or with a `k` suffix) changes it, e.g. to see whether a
+	// fault address moves with the scratch layout.
+	for (const String &arg : OS::get_singleton()->get_cmdline_args()) {
+		if (arg.begins_with("--switch-scratch-per-warp=")) {
+			String value = arg.trim_prefix("--switch-scratch-per-warp=").to_lower();
+			const int multiplier = value.ends_with("k") ? 1024 : 1;
+			value = value.trim_suffix("k");
+			const int bytes = value.to_int() * multiplier;
+			if (bytes >= 512 && bytes <= 64 * 1024 && (bytes % 512) == 0) {
+				queue_maker.perWarpScratchMemorySize = (uint32_t)bytes;
+			} else {
+				ERR_PRINT("Switch: --switch-scratch-per-warp wants 512..65536 bytes in steps of 512.");
+			}
+		}
+	}
+	print_line(vformat("Switch: deko3d queue with %d bytes of scratch per warp.", queue_maker.perWarpScratchMemorySize));
 	queue = dkQueueCreate(&queue_maker);
 	if (queue == nullptr) {
 		ERR_FAIL_V_MSG(ERR_CANT_CREATE, "Switch: failed to create the deko3d queue.");

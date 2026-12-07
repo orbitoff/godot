@@ -97,7 +97,7 @@ one of:
   (deko3d arrives in P2); pass `--headless --rendering-driver dummy`.
 - `ERROR: Couldn't load project data at path ...` - the `.pck` is missing (the export plugin is P3).
 
-Both end the process within a second or two, which is exactly the "black, then it closes" behaviour.
+Both end the process within a second or two, which is exactly the "black, then it closes" behavior.
 There is no DisplayServer yet either, so nothing would be drawn even with a valid project.
 
 ### Passing arguments without nxlink
@@ -128,10 +128,11 @@ platform resolves the real file by scanning that folder for a `.nro` (logged as
 Validates the platform on real hardware without the export pipeline. Two ways to trigger it:
 
 ```bash
-# a) with nxlink: uploads to sdmc:/switch/godot/ and starts the stdio server, so the whole log
-#    streams to the PC as well. `-a` is the console address (only needed if auto-detection fails)
-#    and `-s` starts the stdout/stderr server; hbmenu must be running with its netloader open (Y).
-nxlink -s -p switch/godot --args="--switch-smoke-test" bin/godot.switch.template_debug.arm64.nro
+# a) with nxlink: uploads to sdmc:/switch/godot/godot.nro and starts the stdio server, so the whole
+#    log streams to the PC as well. `-p` is the file path relative to sdmc:/switch/, `-a` is the
+#    console address (only needed if auto-detection fails) and `-s` starts the stdout/stderr server.
+#    hbmenu needs its netloader open (Y); Sphaira listens in the background.
+nxlink -s -p godot/godot.nro --args="--switch-smoke-test" bin/godot.switch.template_debug.arm64.nro
 
 # b) from hbmenu: create this empty file on the SD card first, then just launch the NRO
 #    sdmc:/switch/godot/smoke_test
@@ -188,9 +189,9 @@ The headless path is still available:
 ```bash
 # Copy bin/godot.switch.template_debug.arm64.nro to the SD card, e.g. sdmc:/switch/godot/godot.nro
 # Launch it through nxlink (the log is then streamed back over the network).
-# `-s` runs the stdio server, `-p` is the destination folder relative to `sdmc:/`,
+# `-s` runs the stdio server, `-p` is the destination file relative to `sdmc:/switch/`,
 # `-a <ip>` is only needed when the console cannot be found automatically.
-nxlink -s -p switch/godot --args="--headless --rendering-driver dummy" bin/godot.switch.template_debug.arm64.nro
+nxlink -s -p godot/godot.nro --args="--headless --rendering-driver dummy" bin/godot.switch.template_debug.arm64.nro
 ```
 
 Launch the application through title override (full-memory mode): applet mode only receives a small
@@ -208,6 +209,52 @@ address (i.e. when the NRO was started by `nxlink` or by hbmenu's netloader).
 - **FTP**: run `ftpd` / `ftpsrv` / `sys-ftpd` on the console (port 5000, anonymous by default), then
   `curl -s ftp://<console-ip>:5000/switch/godot/logs/godot.log`. Any FTP client works.
 - **microSD**: power off, put the card in a reader, copy `sdmc:/switch/godot/logs/`.
+
+## Testing on hardware
+
+`platform/switch/tools/sw` runs games on a console without anyone holding it: it sends and starts the
+`.nro`, presses buttons, touches the screen, takes screenshots, collects logs and crash reports, and
+brings the console back after a crash. Everything a run produces lands in `bin/sw/runs/<time>-<project>/`
+with a `summary.txt` on top (outcome, markers, error lines, symbolized crash reports).
+
+### On the console (once)
+
+1. Atmosphere.
+2. [sys-botbase](https://github.com/olliz0r/sys-botbase) 2.5 or later: copy its
+   `atmosphere/contents/430000000000000B/` (with `flags/boot2.flag`) to the SD card and reboot. It
+   listens on TCP 6000 for input, screenshots and the running title.
+3. [Sphaira](https://github.com/ITotalJustice/sphaira) installed as a HOME menu shortcut (Sphaira can
+   install a forwarder for itself). Leave its nxlink on (the default) and enable its FTP server
+   (Y > Network > FTP). Launched from the shortcut it runs with full memory, and as the most recently
+   played title it stays on the first tile, which is what recovery relaunches.
+4. System Settings: auto-sleep off, and the console on a charger that keeps up.
+
+The tool sends sys-botbase commands, so keep the console off Nintendo's network.
+
+### On the PC (once)
+
+- devkitPro with `nxlink` and the AArch64 toolchain (`DEVKITPRO` set, or `"devkitpro"` in `sw.json`).
+- Allow inbound connections for `nxlink` (it serves the game's output), e.g. on Windows:
+  `New-NetFirewallRule -DisplayName nxlink -Direction Inbound -Program "<devkitPro>\tools\bin\nxlink.exe" -Action Allow`
+- With Sphaira open on the console: `platform/switch/tools/sw init <console ip>`. This checks sys-botbase
+  and FTP, records Sphaira's title ID and writes `platform/switch/debug_tools/sw.json` (local, untracked).
+
+### Use
+
+```bash
+sw=platform/switch/tools/sw
+$sw state                                   # home / menu (Sphaira) / app (a game, or Sphaira without FTP)
+$sw launch --nro bin/game/game.nro --remote /switch/game --timeout 60 -- --switch-gpu-breadcrumbs
+$sw last                                    # the last run's summary
+$sw shot; $sw click A; $sw hold ZR 800; $sw stick L 0 1; $sw touch 640 360; $sw drag 100 600 600 600
+$sw ls /switch/game; $sw pull --remote /switch/game --nro bin/game/game.nro; $sw kill; $sw recover
+```
+
+Projects used often go in `sw.json` as profiles (project folder, export preset, `.nro` path, SD folder),
+which adds `$sw export <name> [--clean]` and `$sw launch <name>`. Scripted runs (`$sw run <file>`) are
+text files of steps such as `launch`, `wait_text REGEX TIMEOUT`, `click A`, `touch X Y`, `shot NAME`;
+`sw.py --help` lists them all. The tool's docstring explains how it reads the console's state and what
+recovery does.
 
 ## Platform notes (things that bit us, keep in mind when porting more code)
 
@@ -263,7 +310,7 @@ The file may point at an NRO or at its folder (the NRO inside is picked automati
 does). On quit the log says `Switch: relaunching '<path>' (<n> bytes) on exit.`; if it says
 `Switch: relaunch target '<path>' not found` the path is wrong. A resolved path that still lands on the
 HOME menu means the loader refused the chainload. Without
-that file the behaviour is untouched (exit to HOME). This is the only way to get "quit to the menu"
+that file the behavior is untouched (exit to HOME). This is the only way to get "quit to the menu"
 from inside the app - the alternative is launching Godot from a menu that stays resident (hbmenu does).
 
 ## Not implemented yet

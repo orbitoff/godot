@@ -43,8 +43,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static int s_socket_refcount = 0;
+static bool s_nxlink_stdio = false;
 static int s_csrng_initialized = 0;
 static PadState s_pads[SWITCH_GLUE_MAX_PADS];
 static int s_pad_initialized = 0;
@@ -83,18 +85,34 @@ uint32_t switch_glue_hos_version(void) {
 	return hosversionGet();
 }
 
+// The socket service is shared: main() starts it for nxlink, the OS for the engine's networking. Only the
+// last user stops it.
 int32_t switch_glue_socket_init(void) {
-	Result rc = socketInitializeDefault();
-	if (R_FAILED(rc)) {
-		return (int32_t)rc;
+	if (s_socket_refcount == 0) {
+		Result rc = socketInitializeDefault();
+		if (R_FAILED(rc)) {
+			return (int32_t)rc;
+		}
 	}
 	s_socket_refcount++;
 	return 0;
 }
 
 void switch_glue_socket_exit(void) {
-	if (s_socket_refcount > 0) {
-		s_socket_refcount--;
+	if (s_socket_refcount == 0) {
+		return;
+	}
+	s_socket_refcount--;
+	if (s_socket_refcount == 0) {
+		if (s_nxlink_stdio) {
+			// stdout and stderr are the nxlink socket: writing to them after socketExit() faults inside
+			// newlib, so detach them first (later output only reaches the file logs).
+			fflush(stdout);
+			fflush(stderr);
+			close(STDOUT_FILENO);
+			close(STDERR_FILENO);
+			s_nxlink_stdio = false;
+		}
 		socketExit();
 	}
 }
@@ -103,7 +121,11 @@ int32_t switch_glue_nxlink_connect(void) {
 	if (__nxlink_host.s_addr == 0) {
 		return -1;
 	}
-	return nxlinkConnectToHost(true, true) < 0 ? -1 : 0;
+	if (nxlinkConnectToHost(true, true) < 0) {
+		return -1;
+	}
+	s_nxlink_stdio = true;
+	return 0;
 }
 
 int32_t switch_glue_entropy(uint8_t *r_buffer, uint32_t p_size) {

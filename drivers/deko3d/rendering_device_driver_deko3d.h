@@ -52,6 +52,7 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		DkImage image = {};
 		DkImageLayout layout = {};
 		DkImageFormat dk_format = DkImageFormat_None;
+		uint32_t image_flags = 0; // DkImageFlags the layout was made with.
 		DataFormat format = DATA_FORMAT_MAX;
 		TextureType type = TEXTURE_TYPE_2D;
 		uint32_t width = 0;
@@ -114,6 +115,8 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		ShaderReflection reflection;
 		// Flattened `layout(set, binding) -> slot` map produced by the shader baker.
 		RenderingShaderContainerDeko3D::BindingLayout binding_layout;
+		// Set indices the shader declares bindings in; sets bound at other indices are left out of its draws.
+		uint32_t used_sets = 0;
 	};
 
 	struct RenderPassInfo {
@@ -153,6 +156,7 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		uint32_t presented_count = 0;
 		uint32_t acquired_count = 0;
 		RenderPassID render_pass;
+		// One framebuffer per image, made on first acquire: the engine never frees swapchain framebuffers.
 		FramebufferID framebuffers[IMAGE_COUNT];
 	};
 
@@ -168,6 +172,7 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 
 	struct PipelineInfo {
 		ShaderID shader;
+		bool debug_skip_reported = false; // `--switch-debug-skip-shader` logs each skipped pipeline once.
 		VertexFormatID vertex_format;
 		RenderPrimitive primitive = RENDER_PRIMITIVE_TRIANGLES;
 		DkRasterizerState rasterizer_state = {};
@@ -211,6 +216,10 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		// command buffer's descriptor arrays intact.
 		LocalVector<uint32_t> image_slots;
 		LocalVector<uint32_t> sampler_slots;
+		LocalVector<uint32_t> storage_slots; // Storage images (`imageXX`), a slot space of their own.
+		// The texture behind each filled slot, for breadcrumbs (pointers only, never dereferenced after a free).
+		struct TextureInfo *slot_textures[DK_NUM_TEXTURE_BINDINGS] = {};
+		struct TextureInfo *storage_textures[DK_NUM_IMAGE_BINDINGS] = {};
 		uint64_t created_submit = 0;
 	};
 
@@ -219,7 +228,25 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	static constexpr uint32_t MAX_TEXTURE_SLOTS = 32;
 	static constexpr uint32_t MAX_SAMPLER_SLOTS = 32;
 	static constexpr uint32_t DESCRIPTOR_SIZE = 0x20; // DK_IMAGE_DESCRIPTOR_ALIGNMENT
-	static constexpr uint32_t DESCRIPTOR_BLOCK_SIZE = (MAX_TEXTURE_SLOTS + MAX_SAMPLER_SLOTS) * DESCRIPTOR_SIZE;
+	static constexpr uint32_t MAX_STORAGE_IMAGE_SLOTS = DK_NUM_IMAGE_BINDINGS;
+	// Every draw and dispatch gets a fresh table of texture then storage image descriptors, claimed in order from one
+	// ring shared by all recordings. Indices must not come back quickly with other contents: deko3d never invalidates
+	// the compute side's texture header cache (the QMD invalidate bits stay clear), so a compute shader can sample a
+	// header cached for the same index in an earlier recording, for a texture freed since. Here an index returns only
+	// after RING_TABLES tables (~10 frames), long after any cache has let it go.
+	static constexpr uint32_t DESCRIPTOR_TABLE_ENTRIES = DK_NUM_TEXTURE_BINDINGS + DK_NUM_IMAGE_BINDINGS;
+	static constexpr uint32_t DESCRIPTOR_TABLE_SIZE = DESCRIPTOR_TABLE_ENTRIES * 0x20;
+	static constexpr uint32_t DESCRIPTOR_RING_TABLES = 16384; // 20 MiB; 16384 * 40 indices stay below the 2^20 handle limit.
+	DkMemBlock descriptor_ring = nullptr;
+	uint64_t descriptor_ring_next = 0; // Tables claimed so far; the next table is `descriptor_ring_next % DESCRIPTOR_RING_TABLES`.
+	struct DescriptorRingMark {
+		uint64_t submit = 0;
+		uint64_t start = 0;
+	};
+	LocalVector<DescriptorRingMark> descriptor_ring_marks; // Submitted recordings not known complete, oldest first.
+	// A uniform set's block: texture descriptors, then samplers, then storage image descriptors.
+	static constexpr uint32_t STORAGE_DESCRIPTOR_OFFSET = (MAX_TEXTURE_SLOTS + MAX_SAMPLER_SLOTS) * DESCRIPTOR_SIZE;
+	static constexpr uint32_t DESCRIPTOR_BLOCK_SIZE = STORAGE_DESCRIPTOR_OFFSET + MAX_STORAGE_IMAGE_SLOTS * DESCRIPTOR_SIZE;
 
 	struct CommandPoolInfo {
 		CommandBufferType type = COMMAND_BUFFER_TYPE_PRIMARY;
@@ -247,6 +274,10 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		// Breadcrumbs (see `_crumb_slot`): one entry per render pass, plus the end of the recording.
 		struct Crumb {
 			uint32_t slot = 0; // Two report slots: begin, end.
+			bool compute = false; // A command outside any render pass (dispatch, copy, clear, barrier) rather than a pass.
+			const char *op = nullptr; // Its label; `groups` holds the dispatch size.
+			String detail; // What the command touched (sizes, formats), filled only while breadcrumbs are on.
+			uint32_t groups[3] = {};
 			uint32_t width = 0;
 			uint32_t height = 0;
 			bool swapchain = false;
@@ -267,11 +298,60 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 				uint64_t vtx_addr = 0;
 				uint64_t idx_addr = 0;
 				bool idx_32 = false;
+				// The textures and storage images the draw could read, captured when it was recorded.
+				struct Texture {
+					uint8_t slot = 0;
+					bool storage = false;
+					bool is_view = false;
+					uint8_t image_type = 0;
+					uint8_t view_type = 0;
+					uint16_t format = 0;
+					uint64_t gpu_addr = 0;
+					uint64_t size = 0;
+					uint32_t width = 0;
+					uint32_t height = 0;
+					uint32_t depth = 0;
+					uint32_t layers = 0;
+					uint32_t mipmaps = 0;
+					uint32_t slice_layer = 0;
+					uint32_t slice_mipmap = 0;
+					uint32_t descriptor[8] = {}; // The texture header as written into the draw's table.
+					// Where that header lives, to read back what the GPU saw after a fault (a GPU write can corrupt it).
+					const uint8_t *live_descriptor = nullptr;
+					uint32_t sampler_index = UINT32_MAX;
+					uint32_t sampler_descriptor[8] = {}; // The sampler entry as it was in the pool.
+				};
+				LocalVector<Texture> textures;
+				Rect2i viewport;
+				Rect2i scissor;
+				uint8_t vertex_attribs = 0; // Enabled by the pipeline's vertex format.
+				uint8_t vertex_buffers = 0;
+				// Uniform and storage buffers bound when the draw was recorded (push constants are storage slot 14).
+				struct Buffer {
+					uint8_t slot = 0;
+					bool uniform = false;
+					uint64_t gpu_addr = 0;
+					uint32_t size = 0;
+				};
+				LocalVector<Buffer> buffers;
+				// Every uniform of every bound set: set << 24 | binding << 16 | type << 8, and the slot it resolves to
+				// in the draw's shader (UINT32_MAX: the shader declares no such binding).
+				LocalVector<uint32_t> uniforms;
+				LocalVector<uint32_t> uniform_slots;
 			};
 			LocalVector<Draw> draw_crumbs;
+			LocalVector<Draw::Texture> attachments; // The pass's render targets, recorded like draw textures.
+			Rect2i render_area;
+			LocalVector<Draw::Buffer> buffers; // For a dispatch: the buffers it could read and write.
+			LocalVector<Draw::Texture> textures; // For a dispatch: its textures and storage images.
 		};
 		uint64_t last_idx_addr = 0;
 		bool last_idx_32 = false;
+		Rect2i last_viewport;
+		Rect2i last_scissor;
+		// The buffers bound to each slot, for breadcrumbs (all graphics stages get the same bindings).
+		DkBufExtents bound_ubo[16] = {};
+		DkBufExtents bound_ssbo[16] = {};
 		LocalVector<Crumb> crumbs;
 		uint32_t end_crumb_slot = UINT32_MAX;
 		// Uploads leave the texture cache stale; one invalidating barrier before the next reader covers all of them.
@@ -294,20 +374,22 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		uint32_t push_offset = 0;
 		uint32_t push_current = 0;
 		bool push_fresh = true;
-		DkMemBlock descriptor_memblock = nullptr;
-		DkGpuAddr descriptor_gpu_addr = 0;
-		uint8_t *descriptor_cpu_addr = nullptr;
-		uint32_t descriptor_offset = 0;
+		uint8_t *descriptor_cpu_addr = nullptr; // The current draw's table in the descriptor ring.
+		uint64_t descriptor_ring_start = 0; // Ring position when the recording began (see `descriptor_ring_next`).
 		bool descriptors_bound = false;
-		// The image pool (this buffer's arena) and the global sampler pool are bound once per recording.
+		// The image pool (the driver's descriptor ring) and the sampler pool are bound once per recording.
 		bool descriptor_pools_bound = false;
 		uint32_t descriptor_table_base = 0; // First image index of the current draw's table.
 		uint16_t slot_samplers[32] = {};
+		// What the current descriptor table holds, for breadcrumbs.
+		TextureInfo *bound_textures[DK_NUM_TEXTURE_BINDINGS] = {};
+		TextureInfo *bound_storage[DK_NUM_IMAGE_BINDINGS] = {};
+		uint32_t storage_mask = 0;
 	};
 
 	struct FenceInfo {
 		DkFence fence = {};
-		bool signalled = false;
+		bool signaled = false;
 	};
 
 	RenderingContextDriverDeko3D *context_driver = nullptr;
@@ -367,10 +449,42 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	static constexpr uint32_t DESTROYED_MEM_BLOCK_HISTORY = 1024;
 	LocalVector<MemBlockRecord> destroyed_mem_blocks;
 	uint32_t destroyed_mem_block_next = 0;
+	// Images live at their own GPU addresses: deko3d maps an image memblock several times (pitch, generic, and a
+	// per-image memory kind such as depth), and textures use the latter two, which the memblock records above do not
+	// show. Root textures are recorded here as well, live and recently freed.
+	struct ImageRecord {
+		uint64_t gpu_address = 0;
+		uint64_t size = 0;
+		uint64_t block_address = 0; // The memblock's pitch address, as in `MemBlockRecord`.
+		uint32_t width = 0;
+		uint32_t height = 0;
+		uint32_t depth = 0;
+		uint32_t layers = 0;
+		uint32_t mipmaps = 0;
+		uint32_t format = 0;
+		uint32_t image_type = 0;
+		uint64_t created_submit = 0;
+		uint64_t destroyed_submit = 0;
+	};
+	HashMap<const void *, ImageRecord> live_images;
+	LocalVector<ImageRecord> destroyed_images;
+	uint32_t destroyed_image_next = 0;
 	void _report_gpu_fault();
+	// The CPU mapping of a GPU address inside a live memblock (null if none or not CPU-visible), for dumping contents.
+	const uint8_t *_cpu_pointer_for_gpu(uint64_t p_address) const;
 	// GPU breadcrumbs (`--switch-gpu-breadcrumbs`): timestamps reported at the start and end of each render pass and
 	// after each draw into CPU-visible memory, so a fault can be traced to the draw that started and never finished.
 	bool gpu_breadcrumbs = false;
+	// Experiment switches for bisecting GPU faults: `--switch-gpu-serialize` puts a full barrier (all caches invalidated)
+	// before every draw and dispatch; `--switch-debug-skip-shader=A,B` drops the draws and dispatches of shaders whose
+	// name contains one of the strings.
+	bool gpu_serialize = false;
+	bool debug_compute_texture_override = false; // `--switch-debug-compute-texture-override`, see `_bind_descriptor_arrays`.
+	Vector<String> debug_skip_shaders;
+	// `--switch-debug-bind-only=A,B`: matching draws and dispatches bind everything, then skip only the launch.
+	Vector<String> debug_bind_only_shaders;
+	bool _debug_bind_only(CommandBufferInfo *p_cmd);
+	bool _debug_skip_draw(CommandBufferInfo *p_cmd);
 	static constexpr uint32_t CRUMB_SLOTS = 8192;
 	DkMemBlock crumb_memblock = nullptr;
 	uint32_t crumb_next = 0;
@@ -378,15 +492,44 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		uint64_t submit = UINT64_MAX;
 		LocalVector<CommandBufferInfo::Crumb> crumbs;
 		uint32_t end_slot = UINT32_MAX;
+		uint64_t descriptor_table_gpu = 0; // The recording's texture-header arena.
+		uint64_t descriptor_table_size = 0;
 	};
+	void _crumb_capture_bound_textures(LocalVector<CommandBufferInfo::Crumb::Draw::Texture> &r_textures, const CommandBufferInfo *p_cmd);
+	static void _crumb_capture_buffers(LocalVector<CommandBufferInfo::Crumb::Draw::Buffer> &r_buffers, const CommandBufferInfo *p_cmd);
 	CrumbSubmission crumb_history[4];
 	uint32_t _crumb_slot(CommandBufferInfo *p_cmd);
 	void _crumb_report(CommandBufferInfo *p_cmd, uint32_t p_slot);
 	void _report_crumbs();
+	bool _crumb_op_begin(CommandBufferInfo *p_cmd, const char *p_op, uint32_t p_x = 0, uint32_t p_y = 0, uint32_t p_z = 0);
+	void _crumb_op_end(CommandBufferInfo *p_cmd);
+	// Brackets one command outside a render pass with breadcrumbs.
+	struct OpCrumb {
+		RenderingDeviceDriverDeko3D *driver = nullptr;
+		CommandBufferInfo *cmd = nullptr;
+		bool active = false;
+		OpCrumb(RenderingDeviceDriverDeko3D *p_driver, CommandBufferInfo *p_cmd, const char *p_op) :
+				driver(p_driver), cmd(p_cmd) { active = p_cmd != nullptr && p_driver->_crumb_op_begin(p_cmd, p_op); }
+		~OpCrumb() {
+			if (active) {
+				driver->_crumb_op_end(cmd);
+			}
+		}
+		// Records what the command touched; callers check `active` first so the string is only built when needed.
+		void set_detail(const String &p_detail) {
+			if (active) {
+				cmd->crumbs[cmd->crumbs.size() - 1].detail = p_detail;
+			}
+		}
+	};
+	static String _texture_crumb_detail(const struct TextureInfo *p_texture);
+	static void _print_crumb_texture(const char *p_what, const CommandBufferInfo::Crumb::Draw::Texture &p_texture);
+	static void _crumb_capture_texture(LocalVector<CommandBufferInfo::Crumb::Draw::Texture> &r_textures, const TextureInfo *p_texture, uint32_t p_slot, bool p_storage);
 	void _crumb_draw(CommandBufferInfo *p_cmd, bool p_indexed, uint32_t p_count, uint32_t p_instances, uint32_t p_first, int32_t p_vertex_offset, uint32_t p_first_instance);
 	static void _texture_apply_view(TextureInfo *p_texture, const TextureView &p_view);
 	void _flush_upload_barrier(CommandBufferInfo *p_cmd);
 	uint64_t _buffer_allocation_size(const BufferInfo *p_buffer) const;
+	static uint32_t _block_rows(DataFormat p_format, uint32_t p_height);
 	static uint64_t _copy_buffer_extent(const DkCopyBuf &p_copy, DataFormat p_format, uint32_t p_bytes_per_pixel, uint32_t p_width, uint32_t p_height, uint32_t p_depth);
 	// A memblock cannot be destroyed while queued commands may still read it, so destruction waits
 	// until the queue has moved on: freeing a staging buffer right after recording a copy from it

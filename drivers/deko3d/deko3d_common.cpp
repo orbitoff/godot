@@ -136,6 +136,10 @@ DkImageFormat Deko3DCommon::image_format(RDD::DataFormat p_format) {
 			return DkImageFormat_Z24S8;
 		case RDD::DATA_FORMAT_D32_SFLOAT_S8_UINT:
 			return DkImageFormat_ZF32_X24S8;
+		case RDD::DATA_FORMAT_BC1_RGB_UNORM_BLOCK:
+			return DkImageFormat_RGB_BC1;
+		case RDD::DATA_FORMAT_BC1_RGB_SRGB_BLOCK:
+			return DkImageFormat_RGB_BC1_sRGB;
 		case RDD::DATA_FORMAT_BC1_RGBA_UNORM_BLOCK:
 			return DkImageFormat_RGBA_BC1;
 		case RDD::DATA_FORMAT_BC1_RGBA_SRGB_BLOCK:
@@ -190,6 +194,144 @@ DkImageFormat Deko3DCommon::image_format(RDD::DataFormat p_format) {
 			return DkImageFormat_RGBA_ASTC_8x8_sRGB;
 		default:
 			return DkImageFormat_None;
+	}
+}
+
+// Format capabilities, from deko3d's format traits table (`source/maxwell/format_traits.inc`): the installed
+// library predates `dkImageFormatGetFlags`, and validates layouts against these flags even in release builds.
+
+// Whether images of this format can be render targets (`FormatTraitFlags_CanRender`).
+bool Deko3DCommon::format_can_render(DkImageFormat p_format) {
+	switch (p_format) {
+		case DkImageFormat_None:
+		case DkImageFormat_RGB32_Float:
+		case DkImageFormat_RGB32_Uint:
+		case DkImageFormat_RGB32_Sint:
+		case DkImageFormat_RGBA4_Unorm:
+		case DkImageFormat_RGB5_Unorm:
+		case DkImageFormat_RGB5A1_Unorm:
+		case DkImageFormat_RGB565_Unorm:
+		case DkImageFormat_E5BGR9_Float:
+		case DkImageFormat_RGB_BC1:
+		case DkImageFormat_RGBA_BC1:
+		case DkImageFormat_RGBA_BC2:
+		case DkImageFormat_RGBA_BC3:
+		case DkImageFormat_RGB_BC1_sRGB:
+		case DkImageFormat_RGBA_BC1_sRGB:
+		case DkImageFormat_RGBA_BC2_sRGB:
+		case DkImageFormat_RGBA_BC3_sRGB:
+		case DkImageFormat_R_BC4_Unorm:
+		case DkImageFormat_R_BC4_Snorm:
+		case DkImageFormat_RG_BC5_Unorm:
+		case DkImageFormat_RG_BC5_Snorm:
+		case DkImageFormat_RGBA_BC7_Unorm:
+		case DkImageFormat_RGBA_BC7_Unorm_sRGB:
+		case DkImageFormat_RGBA_BC6H_SF16_Float:
+		case DkImageFormat_RGBA_BC6H_UF16_Float:
+		case DkImageFormat_RGBA_ASTC_4x4:
+		case DkImageFormat_RGBA_ASTC_5x4:
+		case DkImageFormat_RGBA_ASTC_5x5:
+		case DkImageFormat_RGBA_ASTC_6x5:
+		case DkImageFormat_RGBA_ASTC_6x6:
+		case DkImageFormat_RGBA_ASTC_8x5:
+		case DkImageFormat_RGBA_ASTC_8x6:
+		case DkImageFormat_RGBA_ASTC_8x8:
+		case DkImageFormat_RGBA_ASTC_10x5:
+		case DkImageFormat_RGBA_ASTC_10x6:
+		case DkImageFormat_RGBA_ASTC_10x8:
+		case DkImageFormat_RGBA_ASTC_10x10:
+		case DkImageFormat_RGBA_ASTC_12x10:
+		case DkImageFormat_RGBA_ASTC_12x12:
+		case DkImageFormat_RGBA_ASTC_4x4_sRGB:
+		case DkImageFormat_RGBA_ASTC_5x4_sRGB:
+		case DkImageFormat_RGBA_ASTC_5x5_sRGB:
+		case DkImageFormat_RGBA_ASTC_6x5_sRGB:
+		case DkImageFormat_RGBA_ASTC_6x6_sRGB:
+		case DkImageFormat_RGBA_ASTC_8x5_sRGB:
+		case DkImageFormat_RGBA_ASTC_8x6_sRGB:
+		case DkImageFormat_RGBA_ASTC_8x8_sRGB:
+		case DkImageFormat_RGBA_ASTC_10x5_sRGB:
+		case DkImageFormat_RGBA_ASTC_10x6_sRGB:
+		case DkImageFormat_RGBA_ASTC_10x8_sRGB:
+		case DkImageFormat_RGBA_ASTC_10x10_sRGB:
+		case DkImageFormat_RGBA_ASTC_12x10_sRGB:
+		case DkImageFormat_RGBA_ASTC_12x12_sRGB:
+		case DkImageFormat_A5BGR5_Unorm:
+		case DkImageFormat_R_ETC2_Unorm:
+		case DkImageFormat_R_ETC2_Snorm:
+		case DkImageFormat_RG_ETC2_Unorm:
+		case DkImageFormat_RG_ETC2_Snorm:
+		case DkImageFormat_RGB_ETC2:
+		case DkImageFormat_RGB_PTA_ETC2:
+		case DkImageFormat_RGBA_ETC2:
+		case DkImageFormat_RGB_ETC2_sRGB:
+		case DkImageFormat_RGB_PTA_ETC2_sRGB:
+		case DkImageFormat_RGBA_ETC2_sRGB:
+			return false;
+		default:
+			return true;
+	}
+}
+
+// Whether images of this format can be storage images (`FormatTraitFlags_CanLoadStore`).
+bool Deko3DCommon::format_can_load_store(DkImageFormat p_format) {
+	switch (p_format) {
+		case DkImageFormat_R8_Unorm:
+		case DkImageFormat_R8_Snorm:
+		case DkImageFormat_R8_Uint:
+		case DkImageFormat_R8_Sint:
+		case DkImageFormat_R16_Float:
+		case DkImageFormat_R16_Unorm:
+		case DkImageFormat_R16_Snorm:
+		case DkImageFormat_R16_Uint:
+		case DkImageFormat_R16_Sint:
+		case DkImageFormat_R32_Float:
+		case DkImageFormat_R32_Uint:
+		case DkImageFormat_R32_Sint:
+		case DkImageFormat_RG8_Unorm:
+		case DkImageFormat_RG8_Snorm:
+		case DkImageFormat_RG8_Uint:
+		case DkImageFormat_RG8_Sint:
+		case DkImageFormat_RG16_Float:
+		case DkImageFormat_RG16_Unorm:
+		case DkImageFormat_RG16_Snorm:
+		case DkImageFormat_RG16_Uint:
+		case DkImageFormat_RG16_Sint:
+		case DkImageFormat_RG32_Float:
+		case DkImageFormat_RG32_Uint:
+		case DkImageFormat_RG32_Sint:
+		case DkImageFormat_RGBA8_Unorm:
+		case DkImageFormat_RGBA8_Snorm:
+		case DkImageFormat_RGBA8_Uint:
+		case DkImageFormat_RGBA8_Sint:
+		case DkImageFormat_RGBA16_Float:
+		case DkImageFormat_RGBA16_Unorm:
+		case DkImageFormat_RGBA16_Snorm:
+		case DkImageFormat_RGBA16_Uint:
+		case DkImageFormat_RGBA16_Sint:
+		case DkImageFormat_RGBA32_Float:
+		case DkImageFormat_RGBA32_Uint:
+		case DkImageFormat_RGBA32_Sint:
+		case DkImageFormat_RGB10A2_Unorm:
+		case DkImageFormat_RGB10A2_Uint:
+		case DkImageFormat_RG11B10_Float:
+		case DkImageFormat_BGRA8_Unorm:
+			return true;
+		default:
+			return false;
+	}
+}
+
+// Whether images of this format can use the 2D engine (`FormatTraitFlags_CanUse2DEngine`).
+bool Deko3DCommon::format_can_use_2d_engine(DkImageFormat p_format) {
+	switch (p_format) {
+		case DkImageFormat_None:
+		case DkImageFormat_RGB32_Float:
+		case DkImageFormat_RGB32_Uint:
+		case DkImageFormat_RGB32_Sint:
+			return false;
+		default:
+			return true;
 	}
 }
 

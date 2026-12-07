@@ -182,6 +182,10 @@ DisplayServerSwitch::~DisplayServerSwitch() {
 		rendering_context = nullptr;
 	}
 	presenter.finalize();
+	if (native_menu) {
+		memdelete(native_menu);
+		native_menu = nullptr;
+	}
 }
 
 void DisplayServerSwitch::_process_touch() {

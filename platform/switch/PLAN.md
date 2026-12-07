@@ -23,7 +23,7 @@ visionos, web, windows.
 | MVP | 2D/canvas + Mobile 3D in a `.nro` at 720p handheld / 1080p docked, audio, input, export from the PC editor. |
 | Effort | ~26–36 dev-weeks to full parity; ~16–20 to MVP (one engineer, already fluent in Godot's RD). |
 
-Milestones (each is a demonstrable artefact, not a code milestone):
+Milestones (each is a demonstrable artifact, not a code milestone):
 
 - M1 `scons platform=switch` produces a `.nro` that boots, logs to `nxlink` **and** to
   `sdmc:/switch/godot/logs/godot.log` (nxlink cannot download files; the SD log is the fallback).
@@ -105,7 +105,7 @@ decoding (needs a portlib), MIDI/accessibility, Vulkan/OpenGL drivers on device,
 "reverse engineering / legal / niche"). Therefore this lives as a **fork with a self-contained
 `platform/switch` + `drivers/deko3d` + a small, enumerated set of edits to shared files** (§4.F lists
 every one of them). Keep the shared-file diff to a minimum so rebases stay cheap; prefer `#ifdef
-DEKO3D_ENABLED` / build-option gating over behavioural changes.
+DEKO3D_ENABLED` / build-option gating over behavioral changes.
 
 ---
 
@@ -172,7 +172,7 @@ and builds a DkShader. No compiler, no hitches, no libuam on device.
 
 Why not the alternative (compile on device with `libuam.a`, as the Halo/Sonic ports do): it needs uam
 cross-built for aarch64 (meson + patched Mesa), adds ~5–8 MB to the NRO, and costs 85–236 ms per shader on
-a real console. Keep it as an *optional* later optimisation, not as the first design.
+a real console. Keep it as an *optional* later optimization, not as the first design.
 
 Two rewrites inside `RenderingShaderContainerDeko3D::set_code_from_spirv()`:
 
@@ -229,7 +229,7 @@ baker already runs on worker threads).
 ### F. Every edit to shared (non-`platform/`, non-`drivers/deko3d`) code
 
 This is the list as it stands after P0 (§11). Everything here is a "this platform does not have that
-facility" guard; nothing changes behaviour on other platforms.
+facility" guard; nothing changes behavior on other platforms.
 
 | File | Change |
 |---|---|
@@ -373,7 +373,7 @@ failures are diffuse, stop and re-plan: the fallback is the proven `switch-mesa`
 4. `--rendering-method mobile` boots `RendererSceneRenderRD` until it needs a real pipeline; a hard-coded
    clear of the backbuffer proves presentation.
 
-**Gate:** On hardware: an NRO that presents a coloured clear at display rate, dock/undock switches
+**Gate:** On hardware: an NRO that presents a colored clear at display rate, dock/undock switches
 resolution without a crash, `dkQueueIsInErrorState` never trips, and the frame loop survives 10 minutes.
 
 ### P3 — Export plugin (≈2 weeks, parallel with P2)
@@ -478,7 +478,7 @@ single dominating driver function; `deko3d_debug` build is clean of validation w
 
 | # | Risk | Likelihood | Mitigation / decision point |
 |---|---|---|---|
-| R1 | `uam` cannot compile Godot's GLSL (TGSI path limits, unsupported constructs) | medium | **P1.5 gate** before any driver work; failures are localised rewrites; fallback = `switch-mesa`+NVK port. |
+| R1 | `uam` cannot compile Godot's GLSL (TGSI path limits, unsupported constructs) | medium | **P1.5 gate** before any driver work; failures are localized rewrites; fallback = `switch-mesa`+NVK port. |
 | R2 | Spec constants cannot be uniformised (non-constant-foldable positions) | low (all 32 sites are bool/uint branches today) | detect at bake, bake variants, fail loudly; re-check whenever core shaders change. |
 | R3 | deko3d memblock/handle exhaustion at scale (many buffers/textures) | high if naive | §3.C arena suballocator from day one; P8 measurement; never one memblock per resource. |
 | R4 | Emulated render passes + persistent queue state produce "works in menu, black in game" bugs | high | per-pass full state rebinding; `libdeko3dd` validation builds; picture tests per phase. |
@@ -520,7 +520,7 @@ single dominating driver function; `deko3d_debug` build is clean of validation w
 | P6 2D → Mobile → Forward+ | 6 | P7 |
 | P7 audio/input/lifecycle | 3 | P4/P6 |
 | P8 perf/robustness | 4 | — |
-| **Total** | **~26–36 (serialised ~22)** | |
+| **Total** | **~26–36 (serialized ~22)** | |
 
 MVP = P0–P5 + P6.1 (2D) + P6.2 (Mobile) + P7 → **~16–20 weeks**.
 
@@ -659,7 +659,7 @@ ERROR: Error: Couldn't load project data at path "sdmc:/switch". Is the .pck fil
 **Third hardware run** (`boot.txt` + `godot.log`, build `Nov 24 2026 13:39:58`, launch dir
 `sdmc:/switch/last-pod-home/`): **P0 gate closed.**
 
-- `boot.txt` (written before any engine initialisation) and the log both carry the build time, so
+- `boot.txt` (written before any engine initialization) and the log both carry the build time, so
   "which binary ran" is now answered on the device.
 - `argv[0]` was the full `.nro` path this time (earlier it was the folder) — both are handled.
 - `args.txt` is read from the launch folder: `argc=7 (loader passed 1)`, and the engine reports
@@ -721,7 +721,7 @@ A `.pck` exported with `--export-pack` was placed next to the `.nro` and launche
 - black screen is expected: no DisplayServer and no rendering driver yet (P2);
 - the debug build printed `Can't emit non-existing signal "script_changed" / "property_list_changed"`
   once per scripted resource. The same `.pck` runs clean on a host editor build, so it is specific to
-  this build. The check that prints it is `#ifdef DEBUG_ENABLED` only and behaviour is unaffected.
+  this build. The check that prints it is `#ifdef DEBUG_ENABLED` only and behavior is unaffected.
   Likely a `GDType` inheritance/ordering issue (a supertype finalized before its own `ADD_SIGNAL`s);
   the platform-specific difference under suspicion is link section handling (`--gc-sections`), so
   `switch_gc_sections=no` exists as a bisect knob. Tracked for P8.
@@ -827,7 +827,7 @@ resident, which is why the same build returned to hbmenu earlier.
 
 Added `relaunch_on_exit.txt` (path to the launcher's NRO, read from the app dir at exit): when present
 and the loader supports `envSetNextLoad`, the engine chainloads it on quit, which is the only way to
-land back in a chainloading menu. Kept opt-in so the default exit behaviour is unchanged.
+land back in a chainloading menu. Kept opt-in so the default exit behavior is unchanged.
 
 ---
 
@@ -940,7 +940,7 @@ build via `AlwaysBuild`), so `build <time>` in the log identifies the binary.
 No `Switch: deko3d error` line, so the process is faulting rather than being rejected by deko3d, and
 Horizon gives no backtrace. The debug build now prints a short trace of the driver's entry points
 (`Switch: deko3d call <name>`, first 96 calls): the last line printed names the call that was executing
-when the process died, which is enough to localise the fault without a debugger. Remove it once P4b
+when the process died, which is enough to localize the fault without a debugger. Remove it once P4b
 draws.
 
 ### The silent crash: a null compositor factory
@@ -1295,7 +1295,7 @@ This one cost the most time, so it is worth recording precisely.
 state, reported later as `dkFenceWait: Queue entered error state … GPU timeout`, after which all GPU work
 was dropped. Nothing in the message named the offending command.
 
-**Cause**: `DkCopyBuf.rowLength` is a **byte pitch**, passed directly to the copy engine's `PitchIn`.
+**Cause**: `DkCopyBuf.rowLength` is a **byte pitch**, passed directly to the copy engine's `Pitch` input register.
 The copy engine rejects a narrow source pitch: a 4-byte row faults, while 16 bytes copies correctly. The
 engine's staging pitch is now stepped to 64 bytes. The driver originally divided that byte pitch by the
 pixel size again; the final fix forwards `region.row_pitch` unchanged and supplies the region height.
@@ -1318,10 +1318,10 @@ Still outstanding after this fix: `dkSwapchainCreate: initialization failure` on
 (the 2D engine cannot write 3D images; they need a compute copy), and four unbaked `SceneForwardMobile`
 variants (shadow-sampler typing in the GLSL rewriter).
 
-## 21. P4b: descriptor sets, and the cost of uninitialised state
+## 21. P4b: descriptor sets, and the cost of uninitialized state
 
 P4b landed: the baker emits a flat `(set, binding) -> slot` map and `texture -> sampler`
-pairs, the container serialises them in its footer, and the driver writes
+pairs, the container serializes them in its footer, and the driver writes
 `DkImageDescriptor`/`DkSamplerDescriptor` arrays and binds UBO/SSBO at the flat slots.
 Draws are issued and frames loop (hundreds of frames, ~600 draws each).
 
@@ -1337,11 +1337,11 @@ found:
 | 4 | vertex/index/copy paths ignored the dynamic ring slice | draws read an unwritten slice of a per-frame ring |
 | 5 | `command_bind_push_constants` was a stub | vertex-less full-screen quads had no transform |
 | 6 | the baker rewrote `layout(push_constant, std430)` to `std140` | every member after the first `vec2` moved |
-| 7 | `DkVtxAttribState state;` left reserved bit 5 uninitialised | GPU method error at `VertexAttribState` (`0x458`) |
+| 7 | `DkVtxAttribState state;` left reserved bit 5 uninitialized | GPU method error at `VertexAttribState` (`0x458`) |
 | 8 | uniform buffers bound at 16-byte alignment | `checkBuffers` rejects; needs `DK_UNIFORM_BUF_ALIGNMENT` (256) |
 | 9 | attributes appended in list order, not at their `location` | `canvas.glsl` declares 0, 3, 4, 6, 7, 10, 11 sparsely |
 | 10 | `VertexAttributeBindingsMap::frequency` ignored (`divisor` always 0) | instanced `InstanceData` fetched as per-vertex |
-| 11 | sub-mip uploads honoured the engine's `rowLength` | deko3d hangs the queue (§20's rule again) |
+| 11 | sub-mip uploads honored the engine's `rowLength` | deko3d hangs the queue (§20's rule again) |
 | 12 | `R32G32B32A32_UINT`/`SINT` and the 32- and 16-bit integer vertex formats unmapped | `uvec4` attributes fell to `default:` as Float |
 | 13 | `nwindowSetTransform(FLIP_V)` | mirrored every frame; the renderer's orientation was already correct |
 | 14 | texture memory lacked `DkMemBlockFlags_CpuUncached` | the copy engine could write and read the image, the texture unit sampled black |
@@ -1363,7 +1363,7 @@ found:
   dynamic buffer types).
 - **`WARN_PRINT_ONCE` hides a class of failures behind one line.** It cost several rounds.
 - **Instruments must be verified before their result is trusted**: a print placed before its
-  fields were assigned, a budget exhausted early, a readback into uninitialised memory
+  fields were assigned, a budget exhausted early, a readback into uninitialized memory
   (which happily reported shader text as image contents), a `vformat` `%p` that silently
   errored, and a probe drawn *over* the content it was meant to observe. Four rounds were
   lost to these.
@@ -1404,28 +1404,59 @@ those rather than write them from scratch.
 
 ## 22. `platform/switch/debug_tools/`
 
-Everything needed to *test* the port lives in one gitignored folder beside the code, so the
-branch tracks the port alone while the workflow travels with the checkout.
+Local test material lives in this gitignored folder beside the code, so the branch tracks the
+port alone. The closed-loop tool itself is tracked, in `platform/switch/tools/sw` + `sw.py`
+(README: "Testing on hardware"); its local state lives here.
 
 ```
-deploy.sh        build the Switch template and push the artifacts over FTP
-push_sd.sh       upload files to the device, verifying the size afterwards
-pull_logs.sh     fetch the device's logs/ back to bin/swlogs/
-smoke/           a minimal Godot project to validate the renderer by hand
+sw.json          the console address, Sphaira's title ID and project profiles (`sw init`)
+scenarios/       scripted runs for `sw run` (bisect.sw: the Oberon X bisect scene)
+smoke/           a minimal Godot project to validate the renderer
 probe/           GLSL used by the (now removed) canvas diagnostic probes
 shader_spike.py  the P1.5 shader-feasibility spike
 spv2glsl.cpp     ditto
 ```
 
-Machine-specific settings are the defaults at the top of the scripts: `SWITCH_FTP`
-(the device's `ftpd` address), `SWITCH_DIR` (the game folder), and `GODOT_REPO`. Run
-`ftpd.nro` on the Switch first.
+### Closed loop
+
+Nobody has to hold the console. Three things on it make that work:
+
+- **sys-botbase** (sysmodule `430000000000000B`, TCP 6000): virtual Pro Controller buttons and
+  sticks, touch, a JPEG of the screen in about 0.25 s, and the running title ID.
+- **Sphaira's nxlink**: `nxlink -s` sends the `.nro`, starts it and streams its output to the
+  PC. `-p` is relative to `sdmc:/switch/`, and the file stays there, so the game can also be
+  started by hand.
+- **Sphaira's FTP**: the `.pck`, the game's `logs/` and `/atmosphere/crash_reports/`.
+
+The tool sees three states: `home` (no application: the HOME menu or the "software was closed"
+dialog after a crash), `menu` (the Sphaira shortcut runs and FTP answers) and `app` (an
+application runs without FTP: our game, which hbloader runs inside Sphaira's application, or
+Sphaira with FTP off). Recovery from anything is: A until Sphaira is back (it dismisses the
+error dialog, then starts the HOME menu's first tile, Sphaira's shortcut), HOME held 250 ms,
+then X and A to close a hung application.
+
+Behavior worth knowing:
+
+- Sphaira comes back with FTP **off** after a launched `.nro` returns to it; `sw` turns it on
+  through Sphaira's menu, after waiting long enough not to toggle a server that is starting.
+- A GPU error shows the system's error dialog and leaves no crash report; a CPU crash
+  (including one during exit) leaves an Atmosphere report, which `sw` symbolizes with
+  `aarch64-none-elf-addr2line` against the ELF in `bin/` (and warns when its build stamp
+  differs).
+- A 50 ms HOME click is not always seen; X and A then reach the application instead.
 
 Typical loop:
 
-    bash platform/switch/debug_tools/deploy.sh --with-pck   # build + push
-    # launch from hbmenu
-    bash platform/switch/debug_tools/pull_logs.sh           # read bin/swlogs/godot.log
+    sw=platform/switch/tools/sw
+    $sw build                          # template_release (clears the generated module files first)
+    $sw export oxbisect --clean        # --clean after baker changes
+    $sw run bisect.sw --project oxbisect -- --switch-gpu-breadcrumbs
+    $sw last                           # outcome, markers, problems, symbolized crash reports
+
+Ad hoc: `$sw state`, `$sw shot`, `$sw click A`, `$sw hold ZR 800`, `$sw stick L 0 1`,
+`$sw touch 640 360`, `$sw drag ...`, `$sw ls /switch/oberonx`, `$sw pull`, `$sw kill`,
+`$sw recover`. Each run keeps `nxlink.log` (live output), `steps.txt`, screenshots, `device/`
+and `crash_reports/` in `bin/sw/runs/<time>-<project>/`, with `summary.txt` on top.
 
 `smoke/README.md` documents exporting the test project; the short version is that the
 export **must** run with `--rendering-method mobile`, because the baker bakes whatever the
@@ -1463,7 +1494,7 @@ missing shaders. 3D uploads are measured separately instead.
 
 Two instrument mistakes from the same session, and both were the same mistake:
 
-- the first 3D readback ran **before** the upload submissions, so it printed uninitialised
+- the first 3D readback ran **before** the upload submissions, so it printed uninitialized
   image memory (`0x32`) that looked like corrupt data;
 - the second was scheduled after **slice 0**, so slices 1-3 legitimately held garbage and
   looked like a driver bug.
@@ -1486,12 +1517,12 @@ Switch: 3D texture readback [ff0000ff x32 00ff00ff x8]
 ```
 
 32 groups of `ff0000ff` is one 256-byte slice of red, then green starts: slice 0 and slice 1
-carry exactly the authored colours. Eight per-slice copies were issued
+carry exactly the authored colors. Eight per-slice copies were issued
 (`upload ... type=2 mip=0 rect=(0,0,z 8x8x1)`), `queue error: 0`, and the app exited cleanly.
 
 Verified facts about the path:
 
-- the copy engine writes 3D images per slice; `DkImageRect.z` is honoured, so no compute copy
+- the copy engine writes 3D images per slice; `DkImageRect.z` is honored, so no compute copy
   and no `DkImageFlags_Usage2DEngine` (invalid for 3D) are needed;
 - `DkCopyBuf.rowLength` is a byte pitch and `imageHeight` is the region height, as for 2D;
 - the destination view must not carry `layerOffset`/`layerCount` for 3D (deko3d rejects it).
@@ -1550,7 +1581,7 @@ Delete both files (and `bin/obj/modules/register_module_types.gen.*.o`) whenever
 ## 27. The heap corruption behind every "silent" crash
 
 Every crash of the real project was a CPU Data Abort in newlib's allocator (`_malloc_r`/`_free_r`),
-reported by Atmosphère in `sdmc:/atmosphere/crash_reports/` and symbolised with a `debug_symbols=yes`
+reported by Atmosphère in `sdmc:/atmosphere/crash_reports/` and symbolized with a `debug_symbols=yes`
 ELF (code layout is identical with and without symbols). The allocator was the victim each time; two
 separate bugs corrupted it.
 
@@ -1608,7 +1639,7 @@ rendered with `--write-movie` from the same project under the mobile renderer), 
   expose all mips and layers.
 - **deko3d tile-height mismatch** (short images) and **double construction/destruction** of every
   `PagedAllocator` object: see §27.
-- **Uninitialised render targets** showed junk for a frame after the splash: new textures are zeroed.
+- **Uninitialized render targets** showed junk for a frame after the splash: new textures are zeroed.
 - **Descriptors**: one image pool per command buffer and one global, deduplicated sampler pool, bound
   once per recording; per-draw full barriers are gone. Frees are gated on per-submission fences.
 - **Triple-buffered swapchain** (libnx supports it; the "must be 2" note was wrong).
@@ -1673,3 +1704,78 @@ variants; audio/input (P7).
   the address (`_report_gpu_fault`, always on, printed only after a fault), and upload/readback bounds checks
   against the staging buffer. The investigation-only pieces (per-submission counters, per-pipeline first-use
   log, descriptor checker) were removed.
+
+## 31. Diagnostics policy
+
+Tracing and diagnostics stay in the port permanently, behind opt-in flags; clean-ups never remove them. Every
+Godot rebase will break something, and a flag that names the failing pass, draw, dispatch or copy beats rounds of
+trial and error. Current flags (put them in `<app dir>/args.txt`):
+
+- `--switch-gpu-breadcrumbs`: GPU markers around every render pass, draw, compute dispatch, copy, clear and
+  barrier (the latter only outside render passes, with the textures they touch). On a GPU fault or timeout the
+  log lists the last submissions and marks what started and never finished.
+- `--switch-gpu-timing`: per-pass GPU timestamps, reported every 120 frames.
+- `--verbose`: engine verbose output.
+- Always on, printed only when something goes wrong: the GPU fault report (`_report_gpu_fault`, memblock nearest
+  the faulting address and who created it), upload/readback bounds checks, deko3d's own error callback.
+- `--switch-gpu-serialize`: every draw and dispatch waits for the previous one with all GPU caches invalidated.
+- `--switch-debug-skip-shader=A,B`: skip draws and dispatches whose shader name contains A or B.
+- `--switch-debug-bind-only=A,B`: matching dispatches bind everything but do not launch (separates "the
+  bindings fault" from "the shader faults").
+- `--switch-debug-compute-texture-override`, `--switch-scratch-per-warp=N`: experiment switches for compute
+  textures and the queue's scratch size.
+- Baker (environment): `GODOT_SWITCH_GRAPHICS_CRS_SIZE`, `GODOT_SWITCH_COMPUTE_CRS_SIZE` (CRS patching), and
+  `GODOT_SWITCH_GLSL_PATCH=<json>` (text replacements in a shader's flattened GLSL, to bisect a shader that
+  misbehaves on hardware by cutting its body short; see §32). The baker also prints a message for every shader
+  it cannot make correct (`Switch baker: ...`), which the editor shows as a warning.
+- The local deko3d (`switch_deko3d_dir`, default `$DEVKITPRO/deko3d`, branch `godot-switch` from 0.5.0) prints its
+  work-buffer layout at queue creation and, after a GPU fault, every compute job's QMD and bindings.
+
+## 32. Oberon X: the particle crash was integer division, and the closed loop
+
+**Symptom**: Oberon X crashed when the level selector's ship (a `GPUParticles3D` trail) appeared: GPU page fault,
+info `0x100`/`0x400` (texture-unit/L1 clients), at `0x5_xxxx_xxxx`, i.e. the 36-bit heap base plus a 32-bit
+garbage offset, varying from build to build. A second, intermittent fault in a lit-ship scene (`0xd03`) has not
+recurred since the CRS fix was re-baked and may have been the same family.
+
+**Dead ends** (each cost a deploy cycle, all ruled out): queue scratch size and layout (doubling the scratch
+allocation in the local deko3d, reverted), graphics/compute CRS size, `--switch-gpu-serialize`, descriptor ring
+reuse, texture headers and samplers (all valid), the compute QMD cache-invalidate bits (set in the local deko3d,
+reverted), uninitialized buffers (now zero-filled anyway), the particle buffers' contents.
+
+**Method**: the closed-loop tool (§22) plus `GODOT_SWITCH_GLSL_PATCH`. Returning at the top of `main()` of
+`ParticlesShaderRD` completed; returning before `uint index = ...` completed; returning before the `clear` block
+crashed. What lies between is `index`, `frame = particle % params.trail_size` and the first read of
+`frame_history.data[frame]`. Forcing `frame = 0` completed, and so did exact float-based helpers.
+
+**Root cause**: `uam` lowers integer division and modulo by a non-constant to floating point ("program uses
+non-constant integer division/modulo, which is unsupported by hardware") and the code it produces returns garbage
+on the GPU, here a huge `frame`, so the frame-history read landed 3 GiB past the heap. Constant divisors are
+fine. 6 of 102 shader families contain such a division (3 used on mobile).
+
+**Fix** (`dksh_bake.py`): `INTEGER_DIVISION_RULES` rewrites the known sites to `dk_udiv`/`dk_umod`/`dk_idiv`
+(exact for the small values these shaders use): `ParticlesShaderRD`, `ParticlesCopyShaderRD`,
+`LuminanceReduceRasterShaderRD`, `OctmapFilterShaderRD`. A rule that stops matching, and any shader that still makes
+`uam` print the warning (SSIL and the SDFGI debug probes today; neither is used on mobile), is reported as
+`Switch baker: ...` and shows up as an editor warning, so a Godot update cannot reintroduce this silently.
+
+**Other fixes in this batch**
+- `buffer_create` zero-fills the buffer: the engine relies on fresh buffers being zero, deko3d memory is reused.
+- Swapchain framebuffers are made once per image and freed with the swapchain (they leaked one per frame), the
+  swapchain render pass is freed, and `DisplayServerSwitch` frees its `NativeMenu`.
+- `Dependency::~Dependency` unhooks leaked instances in every build (it did so only in debug builds), which fixes
+  the crash in `~RendererSceneCull` on exit of projects that leak instances.
+- The socket service is reference counted and stopped by its last user; stdout/stderr (the nxlink socket) are
+  closed before it stops. Exit used to crash in `fprintf` after `socketExit`.
+- `libdeko3d` is built from the local checkout (`switch_deko3d_dir`), with dekotools built from source.
+
+**Closed loop** (§22): `platform/switch/tools/sw` drives the console (sys-botbase, Sphaira's nxlink and FTP),
+builds, exports, runs scenarios, collects logs and symbolized crash reports, and recovers after crashes. A
+bisect run that took a person several minutes is one command; the bisect above was 12 deploy cycles.
+
+**Verified on hardware**: the bisect scene runs all five variants; Oberon X's menu -> Play (touch) -> level selector
+renders with the ship's particle trail; Last Pod Home renders, plays audio and takes the stick, and exits cleanly.
+
+**Still open**: `TonemapMobileShaderRD` variants 2/3 (`input_attachment_index`), Oberon X at 12 FPS in the level
+selector (30 in the menu), runtime-created materials/shaders, character animation, the objects Oberon X leaks
+at exit (harmless now), swkbd and rumble.

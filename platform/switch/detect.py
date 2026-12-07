@@ -60,6 +60,11 @@ def get_opts():
             "Link the deko3d debug/validation library (libdeko3dd) instead of the release one",
             True,
         ),
+        (
+            "switch_deko3d_dir",
+            "deko3d to link: 'auto' (a built checkout in $DEVKITPRO/deko3d, else libnx's), 'system' (libnx's) or a checkout path",
+            "auto",
+        ),
         ("switch_title", "NACP title", "Godot Engine"),
         ("switch_author", "NACP author", "Godot Engine contributors"),
         ("switch_version", "NACP version", "1.0.0"),
@@ -165,6 +170,21 @@ def configure(env: "SConsEnvironment"):
         env.Append(LIBPATH=[portlibs_dir + "/lib"])
     # deko3d before libnx: static link order, its debug build resolves symbols from libnx.
     env.Append(LIBS=["deko3dd" if env["switch_deko3d_debug"] else "deko3d", "nx"])
+    # The port links its own deko3d build (a checkout with the port's fixes, see platform/switch/README.md) when one
+    # is present: its headers and libraries go ahead of libnx's copy.
+    deko3d_dir = env["switch_deko3d_dir"]
+    if deko3d_dir == "auto":
+        candidate = os.path.join(root, "deko3d").replace("\\", "/")
+        deko3d_dir = candidate if os.path.isfile(candidate + "/lib/libdeko3d.a") else "system"
+    if deko3d_dir != "system":
+        if not os.path.isfile(deko3d_dir + "/lib/libdeko3d.a"):
+            print_error("switch_deko3d_dir=%s has no lib/libdeko3d.a (build it with `make` there)." % deko3d_dir)
+            sys.exit(255)
+        env.Prepend(CPPPATH=[deko3d_dir + "/include"])
+        env.Prepend(LIBPATH=[deko3d_dir + "/lib"])
+        print("Switch: linking deko3d from %s." % deko3d_dir)
+    else:
+        print("Switch: linking libnx's deko3d.")
 
     # The default archives hold non-PIC objects whose RTTI tables land in `.rodata`, which `-z text`
     # rejects; `lib/pic` must be searched first.

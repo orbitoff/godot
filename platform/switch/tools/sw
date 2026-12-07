@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Runs sw.py (the Switch closed-loop tool) with the repository's virtual environment when there is one.
+here="$(cd "$(dirname "$0")" && pwd)"
+repo="$here/../../.."
+if [ -n "${MSYSTEM:-}" ]; then
+	# Git Bash / MSYS2: keep /switch/... arguments as they are, and hand Python a Windows path.
+	export MSYS_NO_PATHCONV=1
+	here="$(cd "$here" && pwd -W)"
+fi
+for py in "$repo/.venv/Scripts/python.exe" "$repo/.venv/bin/python"; do
+	if [ -x "$py" ]; then
+		exec "$py" "$here/sw.py" "$@"
+	fi
+done
+exec "$(command -v python3 || command -v python)" "$here/sw.py" "$@"

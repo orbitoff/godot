@@ -41,7 +41,8 @@ class EditorExportPlatformSwitch : public EditorExportPlatform {
 
 	String _get_devkitpro_path(const Ref<EditorExportPreset> &p_preset) const;
 	String _get_tool(const Ref<EditorExportPreset> &p_preset, const String &p_name) const;
-	Error _copy_template_nro(const String &p_template, const String &p_destination, const Ref<EditorExportPreset> &p_preset);
+	Vector<uint8_t> _make_icon(const Ref<EditorExportPreset> &p_preset);
+	Error _build_nro(const String &p_template, const String &p_destination, const Ref<EditorExportPreset> &p_preset);
 
 public:
 	virtual void get_preset_features(const Ref<EditorExportPreset> &p_preset, List<String> *r_features) const override;

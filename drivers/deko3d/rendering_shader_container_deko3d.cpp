@@ -85,7 +85,7 @@ bool RenderingShaderContainerDeko3D::_set_code_from_source(const String &p_shade
 	dir->change_dir(work_dir);
 
 	// Index order of `p_stage_sources` follows the RenderingDevice stage order.
-	static const char *stage_names[] = { "vert", "frag", "tesc", "tese", "comp" };
+	static const char *stage_names[] = { "vert", "frag", "tesc", "tese", "comp" }; // codespell:ignore tese
 	static const RDC::ShaderStage stage_ids[] = {
 		RDC::SHADER_STAGE_VERTEX, RDC::SHADER_STAGE_FRAGMENT, RDC::SHADER_STAGE_TESSELATION_CONTROL,
 		RDC::SHADER_STAGE_TESSELATION_EVALUATION, RDC::SHADER_STAGE_COMPUTE
@@ -157,6 +157,10 @@ bool RenderingShaderContainerDeko3D::_set_code_from_source(const String &p_shade
 	if (exit_code != 0) {
 		ERR_PRINT(output);
 		ERR_FAIL_V_MSG(false, vformat("Switch: baking '%s' failed.", p_shader_name));
+	}
+	if (!output.strip_edges().is_empty()) {
+		// The baker reports shaders it cannot make correct (see `INTEGER_DIVISION_RULES`) without failing them.
+		WARN_PRINT(vformat("Switch: baking '%s': %s", p_shader_name, output.strip_edges()));
 	}
 
 	for (int i = 0; i < output_paths.size(); i++) {

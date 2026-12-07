@@ -22,6 +22,7 @@ The slot assignment and texture/sampler pairing are returned so the driver binds
 slots the baked shader expects.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -31,7 +32,7 @@ STAGE_ARGS = {
     "vert": "vert",
     "frag": "frag",
     "comp": "comp",
-    "tese": "tess_eval",
+    "tese": "tess_eval",  # codespell:ignore tese
     "tesc": "tess_ctrl",
     "geom": "geom",
 }
@@ -64,28 +65,30 @@ def rewrite_spec_constants(source):
         constant_id = int(match.group(1))
         type_name, name, default = match.group(2), match.group(3), match.group(4).strip()
         if constant_id >= SPEC_CONSTANT_COUNT:
-            raise RuntimeError("specialization constant %d of '%s' exceeds the %d the driver supports" % (constant_id, name, SPEC_CONSTANT_COUNT))
-        word = "_deko_sc.values[%d][%d]" % (constant_id >> 2, constant_id & 3)
+            raise RuntimeError(
+                f"specialization constant {constant_id} of '{name}' exceeds the {SPEC_CONSTANT_COUNT} the driver supports"
+            )
+        word = f"_deko_sc.values[{constant_id >> 2}][{constant_id & 3}]"
         if type_name == "bool":
-            value = "(%s != 0u)" % word
+            value = f"({word} != 0u)"
         elif type_name == "int":
-            value = "int(%s)" % word
+            value = f"int({word})"
         elif type_name == "uint":
             value = word
         else:
-            value = "uintBitsToFloat(%s)" % word
-        is_set = "((_deko_sc.mask & %du) != 0u)" % (1 << constant_id)
-        text = "\n#define %s (%s ? %s : %s(%s))\n" % (name, is_set, value, type_name, default)
+            value = f"uintBitsToFloat({word})"
+        is_set = f"((_deko_sc.mask & {1 << constant_id}u) != 0u)"
+        text = f"\n#define {name} ({is_set} ? {value} : {type_name}({default}))\n"
         if not declared:
             declared = True
             text = (
-                "\nlayout(binding = %d, std140) uniform %s {\n\tuvec4 values[%d];\n\tuint mask;\n} _deko_sc;"
-                % (SPEC_CONSTANT_SLOT, SPEC_CONSTANT_BLOCK, SPEC_CONSTANT_COUNT // 4)
-                + text
+                f"\nlayout(binding = {SPEC_CONSTANT_SLOT}, std140) uniform {SPEC_CONSTANT_BLOCK} {{\n"
+                f"\tuvec4 values[{SPEC_CONSTANT_COUNT // 4}];\n\tuint mask;\n}} _deko_sc;" + text
             )
         return text
 
     return _SPEC_CONSTANT.sub(replace, source)
+
 
 _LAYOUT = r"layout\s*\(([^)]*)\)"
 _LAYOUT_BINDING = re.compile(_LAYOUT)
@@ -117,9 +120,7 @@ _SAMPLER_DECLARATION = re.compile(
 # `sampler3D(tex_array[i], sampler_or_index)`: the second argument is a sampler object in Vulkan, but
 # Godot's own compiler also accepts a *slot index* there.
 # Shadow constructors are rewritten into helper calls, so they are excluded from the generic collapse.
-_COMBINED_CTOR_CALL = re.compile(
-    r"((?:i|u)?sampler(?!\w*Shadow)\w*)\s*\(\s*(.+?)\s*,\s*([^(),]+?)\s*\)"
-)
+_COMBINED_CTOR_CALL = re.compile(r"((?:i|u)?sampler(?!\w*Shadow)\w*)\s*\(\s*(.+?)\s*,\s*([^(),]+?)\s*\)")
 
 _COMBINED_CTOR = re.compile(r"((?:i|u)?sampler\w*)\s*\(\s*(.+?)\s*,\s*([^(),]+?)\s*\)")
 
@@ -157,7 +158,7 @@ def _merge_in_functions(source):
         # combined sampler: one function can sample the same texture both ways, and no single type
         # satisfies both.
         combined = _TEXTURE_TYPES.get(texture_type, "sampler2D")
-        return "%s%s %s" % (prefix, combined, name)
+        return f"{prefix}{combined} {name}"
 
     source = re.sub(
         r"([(,]\s*)(?:highp\s+|mediump\s+|lowp\s+)?(texture2D|texture3D|textureCube"
@@ -204,11 +205,11 @@ def merge_samplers(source):
 
     def shadow_proj(match):
         shadow_used[0] = True
-        return "deko3d_shadow_proj(%s, %s)" % (match.group(1), match.group(2))
+        return f"deko3d_shadow_proj({match.group(1)}, {match.group(2)})"
 
     def shadow_2d(match):
         shadow_used[0] = True
-        return "deko3d_shadow_2d(%s, %s)" % (match.group(1), match.group(2))
+        return f"deko3d_shadow_2d({match.group(1)}, {match.group(2)})"
 
     source = re.sub(r"textureProj\s*\(\s*" + shadow_ctor + r"\s*,\s*(.+?)\)", shadow_proj, source)
     source = re.sub(r"texture(?:Lod)?\s*\(\s*" + shadow_ctor + r"\s*,\s*(.+?)(?:,\s*[^,()]+)?\)", shadow_2d, source)
@@ -228,7 +229,7 @@ def merge_samplers(source):
             combined = used
         if combined is None:
             return match.group(0)
-        return "uniform %s %s%s;" % (combined, name, suffix)
+        return f"uniform {combined} {name}{suffix};"
 
     source = re.sub(
         r"uniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(texture\w+)\s+(\w+)(\s*\[[^\]]*\])?\s*;",
@@ -245,7 +246,9 @@ def merge_samplers(source):
                 lambda match, n=name: "" if match.group(1) == n else match.group(0), source
             )
 
-    source = re.sub(r"\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?sampler\s+(\w+)(\s*\[[^\]]*\])?\s*;", r"int \g<1>\g<2>;", source)
+    source = re.sub(
+        r"\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?sampler\s+(\w+)(\s*\[[^\]]*\])?\s*;", r"int \g<1>\g<2>;", source
+    )
     source = re.sub(r"([(,]\s*)sampler\s+(\w+)(\s*\[[^\]]*\])?", r"\g<1>int \g<2>\g<3>", source)
 
     if shadow_used[0]:
@@ -285,7 +288,6 @@ def _classify(declaration, type_macros=None):
     return None
 
 
-
 # Read-only storage blocks the scene shaders index per light/probe/decal. Godot refills them every frame
 # with only the culled, visible entries, so the first 64 KiB (a uniform buffer's limit) is always enough.
 # The compiler turns storage-buffer reads into uncached global loads (hundreds of cycles each), while
@@ -312,7 +314,9 @@ def _members(body):
     members = []
     for statement in body.split(";"):
         statement = re.sub(r"//[^\n]*", "", statement)
-        words = [w for w in statement.split() if w not in ("highp", "mediump", "lowp", "precise", "restrict", "readonly")]
+        words = [
+            w for w in statement.split() if w not in ("highp", "mediump", "lowp", "precise", "restrict", "readonly")
+        ]
         if len(words) < 2:
             continue
         type_name, declarator = words[0], "".join(words[1:])
@@ -379,7 +383,8 @@ def _padding_as_vectors(members):
     out = []
     for type_name, name, array in members:
         if name.startswith("pad") and type_name in ("float", "int", "uint") and array in (2, 3, 4):
-            out.append(("%svec%d" % ({"float": "", "int": "i", "uint": "u"}[type_name], array), name, None))
+            prefix = {"float": "", "int": "i", "uint": "u"}[type_name]
+            out.append((f"{prefix}vec{array}", name, None))
         else:
             out.append((type_name, name, array))
     return out
@@ -429,7 +434,7 @@ def promote_readonly_buffers(source, stage):
         if "std140" not in new_qualifier:
             new_qualifier += ", std140"
         count = max(1, UNIFORM_BLOCK_MAX_SIZE // std430[0])
-        return "layout(%s) uniform %s {\n\t%s %s[%d];\n} %s;" % (new_qualifier, block, element_type, element_name, count, instance)
+        return f"layout({new_qualifier}) uniform {block} {{\n\t{element_type} {element_name}[{count}];\n}} {instance};"
 
     source = _PROMOTE.sub(try_promote, source)
 
@@ -437,9 +442,10 @@ def promote_readonly_buffers(source, stage):
         if match.group(1) not in rewritten_structs:
             return match.group(0)
         body = _PADDING.sub(
-            lambda m: "%svec%s %s" % ({"float": "", "int": "i", "uint": "u"}[m.group(1)], m.group(3), m.group(2)), match.group(2)
+            lambda m: "{}vec{} {}".format({"float": "", "int": "i", "uint": "u"}[m.group(1)], m.group(3), m.group(2)),
+            match.group(2),
         )
-        return "struct %s {%s};" % (match.group(1), body)
+        return f"struct {match.group(1)} {{{body}}};"
 
     source = _STRUCT.sub(rewrite_struct, source)
     return source, promoted
@@ -461,6 +467,17 @@ def flip_vertex_y(source):
         return source
     source = _MAIN_DECLARATION.sub("void _deko_main()", source, count=1)
     return source + "\nvoid main() {\n\t_deko_main();\n\tgl_Position.y = -gl_Position.y;\n}\n"
+
+
+def _array_size(declaration, defines):
+    """Element count of `type name[N]` (N a literal or a #define), 1 for a plain or unsized declaration."""
+    match = re.search(r"\[\s*(\w+)\s*\]\s*$", declaration.strip())
+    if match is None:
+        return 1
+    token = match.group(1)
+    if token.isdigit():
+        return max(int(token), 1)
+    return max(defines.get(token, 1), 1)
 
 
 def flatten(source, stage):
@@ -522,14 +539,16 @@ def flatten(source, stage):
     source = re.sub(r"layout\s*\([^)]*\)\s*(int|uint)\s+(\w+)\s*;", r"const \g<1> \g<2> = 0;", source)
 
     # `set=` is often a macro (`MATERIAL_UNIFORM_SET`); the values come from the source's own defines.
-    set_defines = {m.group(1): int(m.group(2)) for m in re.finditer(r"#define\s+(\w+)\s+(\d+)\s*$", source, flags=re.MULTILINE)}
+    set_defines = {
+        m.group(1): int(m.group(2)) for m in re.finditer(r"#define\s+(\w+)\s+(\d+)\s*$", source, flags=re.MULTILINE)
+    }
 
     def resolve_set(token):
         if token.isdigit():
             return int(token)
         if token in set_defines:
             return set_defines[token]
-        raise RuntimeError("%s: cannot resolve uniform set '%s' to an index" % (stage, token))
+        raise RuntimeError(f"{stage}: cannot resolve uniform set '{token}' to an index")
 
     _push_blocks = []
     slots = {key: 0 for key in SLOT_LIMITS}
@@ -545,11 +564,9 @@ def flatten(source, stage):
     binding_map["push_constant"] = PUSH_CONSTANT_SLOT
     source = re.sub(
         r"layout\s*\(\s*push_constant[^)]*\)\s*uniform\s+",
-        "layout(binding = %d, std430) readonly buffer " % PUSH_CONSTANT_SLOT,
+        f"layout(binding = {PUSH_CONSTANT_SLOT}, std430) readonly buffer ",
         source,
     )
-
-
 
     source, promoted_buffers = promote_readonly_buffers(source, stage)
 
@@ -569,11 +586,11 @@ def flatten(source, stage):
 
         if SPEC_CONSTANT_BLOCK in declaration:
             # The driver's own block: its slot is fixed, not taken from a descriptor set.
-            return "layout(%s)" % qualifier
+            return f"layout({qualifier})"
 
         if "std430" in qualifier and "buffer" in declaration and _SET_BINDING.search(qualifier) is None:
             # Already a std430 storage block (a converted push-constant block): leave its binding.
-            return "layout(%s)" % qualifier
+            return f"layout({qualifier})"
 
         set_match = _SET_BINDING.search(qualifier)
         resource = _classify(declaration, type_macros)
@@ -581,19 +598,20 @@ def flatten(source, stage):
         # Blit and a few internal shaders declare a binding without a set, which means set 0.
         set_token = set_match.group(1) if set_match else ("0" if binding else None)
         if set_token is None or resource is None:
-            return "layout(%s)" % qualifier
+            return f"layout({qualifier})"
 
         binding_value = int(binding.group(1)) if binding else 0
 
         set_index = resolve_set(set_token)
         key = (resource, set_index, binding_value)
         if key not in assigned:
-            if slots[resource] >= SLOT_LIMITS[resource]:
-                raise RuntimeError(
-                    "%s: more than %d %s bindings" % (stage, SLOT_LIMITS[resource], resource)
-                )
+            # GLSL gives an array binding N the units N..N+size-1 (`texture3D sdf_vec_textures[MAX_3D_TEXTURES]` in
+            # particles): reserve them all, or the next declaration lands on the array's later elements.
+            count = _array_size(declaration, defines) if resource in ("texture", "image") else 1
+            if slots[resource] + count > SLOT_LIMITS[resource]:
+                raise RuntimeError(f"{stage}: more than {SLOT_LIMITS[resource]} {resource} bindings")
             assigned[key] = slots[resource]
-            slots[resource] += 1
+            slots[resource] += count
         slot = assigned[key]
 
         # The declared name is the last identifier, before any array suffix.
@@ -605,7 +623,7 @@ def flatten(source, stage):
         if resource == "ubo" and any(resolve_set(t) == set_index and b == binding_value for t, b in promoted_buffers):
             # A storage buffer promoted to a uniform block: the driver binds it with the uniform-buffer call.
             flag = PROMOTED_SLOT_FLAG
-        binding_map["%d:%d" % (set_index, binding_value)] = slot | flag
+        binding_map[f"{set_index}:{binding_value}"] = slot | flag
         if slot not in binding_map.setdefault(resource, []):
             binding_map[resource].append(slot)
 
@@ -616,8 +634,9 @@ def flatten(source, stage):
             for part in qualifier.split(",")
             if part.strip() and not part.strip().startswith(("set", "binding"))
         ]
-        return "layout(%s)" % ", ".join(["binding = %d" % slot] + others)
+        return "layout({})".format(", ".join([f"binding = {slot}"] + others))
 
+    defines = {name: int(value) for name, value in re.findall(r"^\s*#define\s+(\w+)\s+(\d+)\s*$", source, re.M)}
     source = _LAYOUT_BINDING.sub(replace_layout, source)
 
     # The driver can only see bindings, so the `texture -> sampler` names are resolved to the bindings
@@ -629,14 +648,12 @@ def flatten(source, stage):
         sampler_set = sampler_declarations.get(sampler_name)
         if texture_binding is None or sampler_set is None:
             continue
-        pair_bindings.append(
-            {
-                "texture_set": texture_binding[0],
-                "texture_binding": texture_binding[1],
-                "sampler_set": resolve_set(sampler_set[0]),
-                "sampler_binding": sampler_set[1],
-            }
-        )
+        pair_bindings.append({
+            "texture_set": texture_binding[0],
+            "texture_binding": texture_binding[1],
+            "sampler_set": resolve_set(sampler_set[0]),
+            "sampler_binding": sampler_set[1],
+        })
     binding_map["pairs"] = pair_bindings
     return source, binding_map
 
@@ -658,11 +675,100 @@ def dksh_header(data):
     }
 
 
-def bake_stage(source, stage, uam_path, extra_args=()):
+# `uam` lowers integer division and modulo by a non-constant to floating point, and the code it generates returns
+# garbage on the GPU (`particle % params.trail_size` came out as a huge value, and the particle shader then read its
+# frame history at a wild address: a texture-unit page fault 3 GiB past the heap). Constant divisors are fine. The
+# few Godot shaders that divide by a variable get these exact float-based helpers instead; any other shader that
+# still makes `uam` print its warning is reported when baked.
+INTEGER_DIVISION_HELPERS = """uint dk_udiv(uint a, uint b) {
+	uint q = uint(float(a) / float(b));
+	int r = int(a) - int(q * b);
+	if (r < 0) {
+		q -= 1u;
+	} else if (r >= int(b)) {
+		q += 1u;
+	}
+	return q;
+}
+
+uint dk_umod(uint a, uint b) {
+	return a - dk_udiv(a, b) * b;
+}
+
+ivec2 dk_idiv(ivec2 a, ivec2 b) {
+	ivec2 q = ivec2(vec2(a) / vec2(b));
+	ivec2 r = a - q * b;
+	q -= ivec2(lessThan(r, ivec2(0)));
+	q += ivec2(greaterThanEqual(r, b));
+	return q;
+}
+
+"""
+
+# (find, replace) text rules per shader family, applied to every occurrence. A rule that matches nothing is reported:
+# Godot changed the shader, and the division it was written for may now be unprotected.
+PARTICLES_DIVISION_RULES = [
+    ("particle / params.trail_size", "dk_udiv(particle, params.trail_size)"),
+    ("particle % params.trail_size", "dk_umod(particle, params.trail_size)"),
+]
+INTEGER_DIVISION_RULES = {
+    ("ParticlesShaderRD", "comp"): PARTICLES_DIVISION_RULES
+    + [("particle / (params.trail_size - 1)", "dk_udiv(particle, params.trail_size - 1u)")],
+    ("ParticlesCopyShaderRD", "comp"): PARTICLES_DIVISION_RULES
+    + [("params.total_particles / params.trail_size", "dk_udiv(params.total_particles, params.trail_size)")],
+    ("LuminanceReduceRasterShaderRD", "frag"): [
+        (
+            "(dest_pos + ivec2(1)) * settings.source_size / settings.dest_size",
+            "dk_idiv((dest_pos + ivec2(1)) * settings.source_size, settings.dest_size)",
+        ),
+    ],
+    ("OctmapFilterShaderRD", "comp"): [("id.y = id.x / res;", "id.y = dk_udiv(id.x, res);")],
+}
+
+
+def apply_integer_division_rules(glsl, shader_name, stage):
+    for (family, rule_stage), rules in INTEGER_DIVISION_RULES.items():
+        if rule_stage != stage or not shader_name.startswith(family + "_"):
+            continue
+        for find, replace in rules:
+            if find not in glsl:
+                print(f"Switch baker: {shader_name}: integer division rule did not match: {find!r}")
+                continue
+            glsl = glsl.replace(find, replace)
+        if "void main() {" not in glsl:
+            print(f"Switch baker: {shader_name}: no main() to put the integer division helpers before")
+            return glsl
+        return glsl.replace("void main() {", INTEGER_DIVISION_HELPERS + "void main() {", 1)
+    return glsl
+
+
+def apply_glsl_patches(glsl, shader_name, stage):
+    """Debug hook: GODOT_SWITCH_GLSL_PATCH names a JSON file listing text replacements for the flattened GLSL of
+    shaders whose name contains `shader` (optionally one `stage`): [{"shader": "ParticlesShaderRD", "find": "...",
+    "replace": "..."}]. Used to bisect a shader that misbehaves on hardware by cutting its body short; a patch that
+    does not match is reported, so a typo cannot pass for a result."""
+    path = os.environ.get("GODOT_SWITCH_GLSL_PATCH")
+    if not path:
+        return glsl
+    with open(path, encoding="utf-8") as f:
+        patches = json.load(f)
+    for patch in patches:
+        if patch["shader"] not in shader_name or patch.get("stage", stage) != stage:
+            continue
+        if patch["find"] not in glsl:
+            print("GLSL patch for {} ({}) did not match: {!r}".format(shader_name, stage, patch["find"][:60]))
+            continue
+        glsl = glsl.replace(patch["find"], patch["replace"])
+    return glsl
+
+
+def bake_stage(source, stage, uam_path, extra_args=(), shader_name=""):
     """Compiles one stage and returns (dksh bytes, binding map)."""
     glsl, binding_map = flatten(source, stage)
+    glsl = apply_integer_division_rules(glsl, shader_name, stage)
+    glsl = apply_glsl_patches(glsl, shader_name, stage)
     if os.environ.get("DKSH_DUMP_GLSL"):
-        path = os.path.join(os.environ["DKSH_DUMP_GLSL"], "flat_%s_%d.glsl" % (stage, abs(hash(source)) % 100000))
+        path = os.path.join(os.environ["DKSH_DUMP_GLSL"], f"flat_{stage}_{abs(hash(source)) % 100000}.glsl")
         with open(path, "w") as f:
             f.write(glsl)
 
@@ -675,19 +781,45 @@ def bake_stage(source, stage, uam_path, extra_args=()):
         command = [uam_path, "-s", STAGE_ARGS[stage], "-o", out_path] + list(extra_args) + [glsl_path]
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode != 0 or not os.path.exists(out_path):
-            raise RuntimeError("uam failed for %s:\n%s%s" % (stage, result.stdout, result.stderr))
+            raise RuntimeError(f"uam failed for {stage}:\n{result.stdout}{result.stderr}")
+        if "non-constant integer division" in result.stdout + result.stderr:
+            print(
+                "Switch baker: {} ({}): divides integers by a variable, which uam gets wrong on hardware; "
+                "add a rule to INTEGER_DIVISION_RULES.".format(shader_name or "?", stage)
+            )
 
         with open(out_path, "rb") as f:
             data = f.read()
 
     dksh_header(data)  # validates the payload the driver will receive
-    if stage != "comp":
+    if stage != "comp" and GRAPHICS_CRS_SIZE > 0:
         data = reserve_crs_stack(data)
+    if stage == "comp" and COMPUTE_CRS_SIZE is not None:
+        data = set_compute_crs_size(data, COMPUTE_CRS_SIZE)
     return data, binding_map
 
 
 # Per-warp call/reconvergence stack (CRS) spill area for graphics stages, matching what `uam` gives compute.
-GRAPHICS_CRS_SIZE = 0x800
+# `GODOT_SWITCH_GRAPHICS_CRS_SIZE` overrides it (0 keeps `uam`'s own: none).
+GRAPHICS_CRS_SIZE = int(os.environ.get("GODOT_SWITCH_GRAPHICS_CRS_SIZE", "0x800"), 0)
+
+
+# Experiment: `GODOT_SWITCH_COMPUTE_CRS_SIZE` replaces the CRS area `uam` gives compute shaders (0x800).
+COMPUTE_CRS_SIZE = (
+    int(os.environ["GODOT_SWITCH_COMPUTE_CRS_SIZE"], 0) if os.environ.get("GODOT_SWITCH_COMPUTE_CRS_SIZE") else None
+)
+
+
+def set_compute_crs_size(data, size):
+    """Sets a compute DKSH's CRS size (program header `comp.crs_sz`) and its per-warp scratch to match."""
+    header = dksh_header(data)
+    data = bytearray(data)
+    program = header["programs_offset"]
+    crs = int.from_bytes(data[program + 48 : program + 52], "little")
+    scratch = int.from_bytes(data[program + 20 : program + 24], "little")
+    data[program + 48 : program + 52] = size.to_bytes(4, "little")
+    data[program + 20 : program + 24] = (scratch - crs + size).to_bytes(4, "little")
+    return bytes(data)
 
 
 def reserve_crs_stack(data):
@@ -723,8 +855,6 @@ def reserve_crs_stack(data):
 
 def bake_manifest(manifest_path):
     """Bakes the stages listed in a manifest produced by the export plugin."""
-    import json
-
     with open(manifest_path) as f:
         manifest = json.load(f)
 
@@ -733,13 +863,13 @@ def bake_manifest(manifest_path):
         with open(entry["in"]) as f:
             source = f.read()
         try:
-            data, _ = bake_stage(source, entry["stage"], manifest["uam"])
+            data, _ = bake_stage(source, entry["stage"], manifest["uam"], shader_name=os.path.basename(entry["out"]))
         except RuntimeError as error:
             # Keep the rewritten source around: the error refers to line numbers in it.
             glsl, _ = flatten(source, entry["stage"])
             with open(entry["out"] + ".glsl", "w") as f:
                 f.write(glsl)
-            failures.append("%s: %s" % (entry["stage"], error))
+            failures.append("{}: {}".format(entry["stage"], error))
             continue
         with open(entry["out"], "wb") as f:
             f.write(data)
@@ -756,7 +886,7 @@ def bake(shader_name, stage_sources, uam_path):
     for stage, source in stage_sources.items():
         if not source:
             continue
-        stages[stage], stage_map = bake_stage(source, stage, uam_path)
+        stages[stage], stage_map = bake_stage(source, stage, uam_path, shader_name=shader_name)
         binding_map[stage] = stage_map
     return stages, binding_map
 

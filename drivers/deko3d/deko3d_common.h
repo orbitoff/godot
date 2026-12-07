@@ -63,6 +63,9 @@ public:
 	}
 
 	static DkImageFormat image_format(RDD::DataFormat p_format);
+	static bool format_can_render(DkImageFormat p_format);
+	static bool format_can_load_store(DkImageFormat p_format);
+	static bool format_can_use_2d_engine(DkImageFormat p_format);
 	static bool is_depth_format(RDD::DataFormat p_format);
 	static bool is_stencil_format(RDD::DataFormat p_format);
 

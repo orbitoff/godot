@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "display_server_switch.h"
+#include "logger_switch.h"
 #include "os_switch.h"
 #include "switch_glue.h"
 
@@ -180,6 +181,16 @@ int main(int argc, char *argv[]) {
 		os.print("Switch: arg[%d] = '%s'\n", i, argv[i]);
 	}
 	_report_path_args(os, argc, argv);
+
+	// Earlier runs' logs live in `logs/history` (see SwitchFileLogger); keep the newest ones.
+	int log_history = 20;
+	for (int i = 1; i < argc; i++) {
+		if (strncmp(argv[i], "--switch-log-history=", 21) == 0) {
+			log_history = MAX(atoi(argv[i] + 21), 0);
+		}
+	}
+	SwitchFileLogger::prune_history(OS_Switch::get_app_dir().path_join("logs"), log_history);
+	os.print("Switch: earlier runs' logs: logs/history, newest %d kept (--switch-log-history=N).\n", log_history);
 
 	if (_smoke_test_requested(OS_Switch::get_app_dir(), argc, argv)) {
 		os.initialize();
