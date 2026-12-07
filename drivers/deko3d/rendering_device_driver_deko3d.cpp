@@ -1138,6 +1138,11 @@ void RenderingDeviceDriverDeko3D::_texture_apply_view(TextureInfo *p_texture, co
 	}
 }
 
+RDD::TextureSamples RenderingDeviceDriverDeko3D::texture_get_nearest_supported_samples(const TextureFormat &p_format) {
+	// deko3d's multisample modes stop at 8x (`DkMsMode_8x`).
+	return MIN(p_format.samples, TEXTURE_SAMPLES_8);
+}
+
 RDD::TextureID RenderingDeviceDriverDeko3D::texture_create(const TextureFormat &p_format, const TextureView &p_view) {
 	const DkImageFormat dk_format = Deko3DCommon::image_format(p_format.format);
 	ERR_FAIL_COND_V_MSG(dk_format == DkImageFormat_None, TextureID(), vformat("Switch: unsupported texture format %s.", FORMAT_NAMES[p_format.format]));
