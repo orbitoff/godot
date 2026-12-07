@@ -934,7 +934,71 @@ def tool_env(cfg):
     return env
 
 
+def engine_hash(path):
+    """The commit hash compiled into a binary (VERSION_HASH): the newest of the last commits found in it."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    result = subprocess.run(["git", "log", "-200", "--format=%H"], cwd=REPO, capture_output=True, text=True)
+    for commit in result.stdout.split():
+        if commit.encode() in data:
+            return commit
+    return None
+
+
+def find_editor():
+    """The editor build in bin/ that does the exporting (not the small Windows console launcher)."""
+    editors = [p for p in REPO.glob("bin/godot.*.editor.*") if p.suffix in (".exe", "") and ".console." not in p.name]
+    return editors[0] if editors else None
+
+
+def check_engine_hashes(template):
+    """Shader caches are keyed on the engine's commit hash: an editor and a template built at different commits
+    bake shaders the template cannot find, and every shader then falls back to a runtime compile that does not
+    exist on the console (a black screen). Committing changes the hash, so the editor needs rebuilding after one."""
+    editor = find_editor()
+    if editor is None:
+        sys.exit("no editor build in bin/ (run `sw build --target editor`)")
+    editor_hash, template_hash = engine_hash(editor), engine_hash(template)
+    if editor_hash != template_hash:
+        sys.exit(
+            f"the editor was built at commit {str(editor_hash)[:10]} and the template at {str(template_hash)[:10]}: "
+            "the exported shaders would not match. Rebuild the older one (`sw build --target editor` or `sw build`)."
+        )
+
+
+def build_editor(cfg):
+    """The host editor, which does the exporting and bakes the shaders."""
+    for p in [REPO / "modules" / "modules_enabled.gen.h", REPO / "modules" / "register_module_types.gen.cpp"]:
+        p.unlink(missing_ok=True)
+    for p in (REPO / "bin" / "obj" / "modules").glob("register_module_types.gen.*.o"):
+        p.unlink()
+    env = tool_env(cfg)
+    if sys.platform == "win32":
+        # SCons picks MinGW from an MSYS environment; through PowerShell so the venv's Python is the one used.
+        env["MSYSTEM"] = "MINGW64"
+        python = str(Path(sys.executable))
+        cmd = ["powershell", "-NoProfile", "-Command", f"cd '{REPO}'; & '{python}' -m SCons debug_symbols=no winrt=no"]
+    else:
+        cmd = [sys.executable, "-m", "SCons", "debug_symbols=no", "-j8"]
+    return cmd, env
+
+
 def cmd_build(cfg, args):
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    if args.target == "editor":
+        cmd, env = build_editor(cfg)
+        log_path = OUT_DIR / "build-editor.log"
+        log("building the editor")
+        with open(log_path, "wb") as out:
+            rc = subprocess.call(cmd, cwd=REPO, env=env, stdout=out, stderr=subprocess.STDOUT)
+        editor = find_editor()
+        print(
+            f"build exit {rc}, {editor.name if editor else 'no editor'} at commit "
+            f"{str(engine_hash(editor))[:10] if editor else '-'} (log {log_path})"
+        )
+        sys.exit(rc)
     for p in [REPO / "modules" / "modules_enabled.gen.h", REPO / "modules" / "register_module_types.gen.cpp"]:
         p.unlink(missing_ok=True)
     for p in (REPO / "bin" / "obj" / "modules").glob("register_module_types.gen.*.o"):
@@ -942,14 +1006,15 @@ def cmd_build(cfg, args):
     cmd = [sys.executable, "-m", "SCons", "platform=switch", "target=" + args.target, "debug_symbols=yes", "-j8"]
     log(f"building {args.target}")
     log_path = OUT_DIR / (f"build-{args.target}.log")
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
     with open(log_path, "wb") as out:
         rc = subprocess.call(cmd, cwd=REPO, env=tool_env(cfg), stdout=out, stderr=subprocess.STDOUT)
     lines = log_path.read_text(errors="replace").splitlines()
     errors = [line for line in lines if "error:" in line or "Switch: linking" in line]
     print("\n".join(errors[:20]))
     nro = REPO / "bin" / (f"godot.switch.{args.target}.arm64.nro")
-    print(f"build exit {rc}, {nro.name} built {build_stamp(nro)} (log {log_path})")
+    print(
+        f"build exit {rc}, {nro.name} built {build_stamp(nro)} at commit {str(engine_hash(nro))[:10]} (log {log_path})"
+    )
     sys.exit(rc)
 
 
@@ -960,12 +1025,11 @@ def cmd_export(cfg, args):
     if args.clean:
         shutil.rmtree(project_dir / ".godot" / "exported", ignore_errors=True)
     nro.parent.mkdir(parents=True, exist_ok=True)
+    check_engine_hashes(REPO / "bin" / "godot.switch.template_release.arm64.nro")
     # The editor next to the template (shader caches are keyed on the engine version); Windows' console build
     # keeps the output on stdout.
     editors = sorted(REPO.glob("bin/godot.*.editor.*"), key=lambda p: (".console." not in p.name, p.suffix == ".pdb"))
     editors = [p for p in editors if p.suffix in (".exe", "") or p.name.endswith((".x86_64", ".arm64"))]
-    if not editors:
-        sys.exit("no editor build in bin/")
     editor = editors[0]
     cmd = [
         str(editor),
@@ -1083,8 +1147,8 @@ def main():
     sub.add_parser("ftp-on", help="turn Sphaira's FTP on through its menu").set_defaults(fn=cmd_ftp_on)
     sub.add_parser("kill", help="close the running application from the HOME menu").set_defaults(fn=cmd_kill)
     sub.add_parser("recover", help="bring the console back to Sphaira with FTP up").set_defaults(fn=cmd_recover)
-    p = sub.add_parser("build", help="build a Switch template")
-    p.add_argument("--target", default="template_release")
+    p = sub.add_parser("build", help="build a Switch template, or the host editor (--target editor)")
+    p.add_argument("--target", default="template_release", help="template_release, template_debug or editor")
     p.set_defaults(fn=cmd_build)
     p = sub.add_parser("export", help="export a project with the editor in bin/")
     p.add_argument("project", nargs="?")

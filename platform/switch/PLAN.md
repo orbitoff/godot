@@ -1718,7 +1718,17 @@ trial and error. Current flags (put them in `<app dir>/args.txt`):
 - `--verbose`: engine verbose output.
 - Always on, printed only when something goes wrong: the GPU fault report (`_report_gpu_fault`, memblock nearest
   the faulting address and who created it), upload/readback bounds checks, deko3d's own error callback.
-- `--switch-gpu-serialize`: every draw and dispatch waits for the previous one with all GPU caches invalidated.
+- `--switch-gpu-serialize[=draw|compute|after-compute|pass][:BLDIS]`: waits before every draw and dispatch (or
+  only draws, dispatches, after dispatches, at pass starts); the letters pick the barrier (`B` full, `F` fragments,
+  `P` primitives) and the invalidations (`L` L2, `D` descriptors, `I` image, `S` shader), all by default.
+  `--switch-gpu-serialize-shader=A,B`, `-size=MIN-MAX` (framebuffer width) and `-draw=A-B` (draw index in the pass)
+  narrow which draws wait. This is how the draw-barrier below was found.
+- `--switch-trace-draws`: one log line per draw (pass, index, shader, target, geometry, push constants and the
+  start of each bound storage buffer), for the passes `-size` selects.
+- `--switch-gpu-timing-passes=N`: how many passes the timing report lists (0: all, in frame order); each pass is
+  labeled with the shader families it drew.
+- `--switch-gpu-breadcrumbs=lite`: breadcrumbs without their fragment barriers.
+- `--switch-no-draw-barrier`: removes the per-draw barrier (for A/B measurements only).
 - `--switch-debug-skip-shader=A,B`: skip draws and dispatches whose shader name contains A or B.
 - `--switch-debug-bind-only=A,B`: matching dispatches bind everything but do not launch (separates "the
   bindings fault" from "the shader faults").
@@ -1779,3 +1789,38 @@ renders with the ship's particle trail; Last Pod Home renders, plays audio and t
 **Still open**: `TonemapMobileShaderRD` variants 2/3 (`input_attachment_index`), Oberon X at 12 FPS in the level
 selector (30 in the menu), runtime-created materials/shaders, character animation, the objects Oberon X leaks
 at exit (harmless now), swkbd and rumble.
+
+## 33. A barrier before every draw, and where Oberon X's time goes
+
+**The fault**: with breadcrumbs off, Oberon X's level selector crashed the GPU in about two runs out of three
+(texture-unit page fault at the heap base plus garbage, once exactly the bit pattern of 1.0f; elsewhere a wild
+program counter). The breadcrumbs' per-draw barrier hid it, which is why it never showed while debugging.
+
+**Bisected with the serialize flags** (6 to 10 runs each, the fault rate being 0.6 to 0.7 unfixed): a full barrier
+before every draw: 0 faults. Only before dispatches, only after dispatches, only at pass starts or ends, cache
+invalidations without a wait, a fragment barrier, or `DkBarrier_Primitives`: no cure (or, for Primitives at one
+point, a cure that exposed faults in another scene). The draws that needed it were scene draws in the main pass
+after the sky draw.
+
+**The fix**: `_order_draw` records a full barrier before every graphics draw (`--switch-no-draw-barrier` removes
+it). 10 of 10 runs of the level selector clean. It costs about 1.6 ms of GPU time per frame on Last Pod Home and
+about 2.5 ms on the level selector.
+
+**The mechanism is not pinned down.** The leading suspect: every draw's storage buffer addresses, push constants
+and texture handles live in one driver constant buffer that the command stream rewrites before each draw, while a
+long-running shader (the full-screen sky) still reads it. deko3d puts a pipeline nop before texture handle updates
+and nothing before storage buffer updates; adding one there did not clearly cure it. A cheaper cure (a separate
+constant buffer per draw, or push constants as a real uniform buffer) is the thing to try if the barrier's cost matters.
+The bisect scene still faults about once in eight runs with or without the barrier: a second, rarer cause.
+
+**Where the time goes** (Oberon X level selector, handheld, GPU at the system's 307 MHz; 64 ms of GPU per frame,
+12 FPS; the menu is about 18 ms): main 3D pass at 1280x720 with the sky 16.4 ms, canvas pass 7.4 ms, a second 3D
+pass at 972x547 5.3 ms, four tonemap passes about 9 ms, shadow passes (4096 squared and cube) about 10 ms. The UI and
+tonemap passes cost far more than their pixel counts suggest; why is unknown. Most of this is Oberon X's own
+settings (shadows, glow, tonemap options) tuned for phone GPUs: `.switch` overrides are the lever. Docked runs the
+GPU at 768 MHz by default and has not been measured.
+
+**What not to do**: writing the GPU clock through `clkrst` crashed the `pcv` system module (2011-0102), and with it
+`ptm` and `Bus`, taking Atmosphere down; a second crash followed in a run that only read clocks and the valid
+rates. The cause is unknown and the clock code was removed. Do not touch the clock service from the port without a
+reason and a plan for a console that may reboot.

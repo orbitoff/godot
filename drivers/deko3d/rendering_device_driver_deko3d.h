@@ -358,6 +358,9 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 		bool upload_barrier_pending = false;
 		RenderPassInfo *current_render_pass = nullptr;
 		uint32_t current_subpass = 0;
+		String pass_shaders; // Shader families drawn in the current pass, for the timing report.
+		bool barrier_since_draw = false; // A full barrier was recorded since the last draw, so `_order_draw` has nothing to add.
+		uint32_t pass_draw_index = 0; // Draws so far in the current render pass (`--switch-gpu-serialize-draw`).
 		PipelineInfo *current_pipeline = nullptr;
 		// Uniform sets referenced by the next draw. Their descriptors are materialised into a fresh table
 		// at draw time, because Godot may issue consecutive draws without rebinding the pipeline.
@@ -475,16 +478,44 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	// GPU breadcrumbs (`--switch-gpu-breadcrumbs`): timestamps reported at the start and end of each render pass and
 	// after each draw into CPU-visible memory, so a fault can be traced to the draw that started and never finished.
 	bool gpu_breadcrumbs = false;
+	bool gpu_breadcrumbs_lite = false;
+	// `--switch-gpu-breadcrumbs=lite`: markers without the fragment barriers around draws and passes, so the GPU
+	// overlaps work as in a normal run. Hazards that exact breadcrumbs hide show up, with a start-only trail.
 	// Experiment switches for bisecting GPU faults: `--switch-gpu-serialize` puts a full barrier (all caches invalidated)
 	// before every draw and dispatch; `--switch-debug-skip-shader=A,B` drops the draws and dispatches of shaders whose
 	// name contains one of the strings.
-	bool gpu_serialize = false;
+	bool gpu_serialize = false; // Either of the two below (`--switch-gpu-serialize[=draw|compute]`).
+	bool gpu_serialize_draws = false;
+	bool gpu_serialize_dispatches = false;
+	// `--switch-gpu-serialize-shader=A,B`: only draws and dispatches of shaders whose name contains A or B wait.
+	Vector<String> gpu_serialize_shaders;
+	// `--switch-gpu-serialize-size=MIN-MAX`: only draws in passes whose framebuffer width is in the range wait.
+	// `--switch-gpu-serialize-draw=A-B`: only the draws with this per-pass index (counting from 0) wait.
+	uint32_t gpu_serialize_first_draw = 0;
+	uint32_t gpu_serialize_last_draw = UINT32_MAX;
+	uint32_t gpu_serialize_min_width = 0;
+	uint32_t gpu_serialize_max_width = UINT32_MAX;
+	// `--switch-trace-draws`: one log line per draw and dispatch: pass, index in the pass, shader, pipeline, target.
+	bool trace_draws = false;
+	uint32_t trace_draw_pass = 0;
+	bool gpu_serialize_pass_begin = false; // `--switch-gpu-serialize=pass`: a full barrier at the start of every render pass.
+	bool gpu_serialize_after_dispatch = false; // `--switch-gpu-serialize=after-compute`: a full barrier after each dispatch.
+	void _debug_after_dispatch(CommandBufferInfo *p_cmd);
+	void _order_draw(CommandBufferInfo *p_cmd);
+	void _note_pass_shader(CommandBufferInfo *p_cmd);
+	bool order_draws = true; // `--switch-no-draw-barrier` turns it off, for A/B runs.
+	// What the serializing barrier does (`--switch-gpu-serialize=draw:BLDIS`): B a full barrier, then the L2, descriptor,
+	// image and shader cache invalidations. Default: all of them.
+	bool gpu_serialize_barrier = true;
+	DkBarrier gpu_serialize_barrier_mode = DkBarrier_Full; // `F` fragments or `P` primitives instead of `B`.
+	uint32_t gpu_serialize_invalidate = DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image | DkInvalidateFlags_Shader;
 	bool debug_compute_texture_override = false; // `--switch-debug-compute-texture-override`, see `_bind_descriptor_arrays`.
 	Vector<String> debug_skip_shaders;
 	// `--switch-debug-bind-only=A,B`: matching draws and dispatches bind everything, then skip only the launch.
 	Vector<String> debug_bind_only_shaders;
 	bool _debug_bind_only(CommandBufferInfo *p_cmd);
 	bool _debug_skip_draw(CommandBufferInfo *p_cmd);
+	void _trace_draw_geometry(CommandBufferInfo *p_cmd, bool p_indexed, uint32_t p_count, uint32_t p_instances, uint32_t p_first, int32_t p_vertex_offset, uint32_t p_first_instance);
 	static constexpr uint32_t CRUMB_SLOTS = 8192;
 	DkMemBlock crumb_memblock = nullptr;
 	uint32_t crumb_next = 0;
@@ -570,7 +601,9 @@ class RenderingDeviceDriverDeko3D : public RenderingDeviceDriver {
 	LocalVector<TimestampSpan> timestamp_pending;
 	uint64_t timing_gpu_busy_ns = 0;
 	// Per render pass, by its ordinal in the frame: GPU time and a description of the target.
-	static constexpr uint32_t TIMED_PASSES = 64;
+	static constexpr uint32_t TIMED_PASSES = 192;
+	uint32_t timing_pass_report_count = 8; // `--switch-gpu-timing-passes=N`: how many passes to list (0: all, in frame order).
+	uint32_t timing_pass_max = 0; // Highest pass index seen since the last report.
 	uint64_t timing_pass_ns[TIMED_PASSES] = {};
 	String timing_pass_label[TIMED_PASSES];
 	uint32_t timing_pass_ordinal = 0;

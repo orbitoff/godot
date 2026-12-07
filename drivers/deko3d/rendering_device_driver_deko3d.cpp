@@ -86,6 +86,7 @@ void RenderingDeviceDriverDeko3D::_mem_block_destroy(DkMemBlock p_block) {
 void RenderingDeviceDriverDeko3D::_flush_upload_barrier(CommandBufferInfo *p_cmd) {
 	if (p_cmd->upload_barrier_pending) {
 		p_cmd->upload_barrier_pending = false;
+		p_cmd->barrier_since_draw = true;
 		dkCmdBufBarrier(p_cmd->cmd_buf, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
 	}
 }
@@ -162,7 +163,9 @@ void RenderingDeviceDriverDeko3D::_crumb_draw(CommandBufferInfo *p_cmd, bool p_i
 	p_cmd->crumbs[p_cmd->crumbs.size() - 1].draw_crumbs.push_back(draw);
 	// Reports are written when the command stream reaches them, not when the work before them is done: wait for the
 	// draw's fragments so "finished" means finished (breadcrumbs trade speed for exact attribution).
-	dkCmdBufBarrier(p_cmd->cmd_buf, DkBarrier_Fragments, 0);
+	if (!gpu_breadcrumbs_lite) {
+		dkCmdBufBarrier(p_cmd->cmd_buf, DkBarrier_Fragments, 0);
+	}
 	_crumb_report(p_cmd, slot);
 }
 
@@ -188,10 +191,100 @@ void RenderingDeviceDriverDeko3D::_crumb_capture_texture(LocalVector<CommandBuff
 	r_textures.push_back(record);
 }
 
+// Each draw waits for the GPU to finish everything before it (a full barrier).
+//
+// Without it, Oberon X's level selector crashed the GPU in about two runs out of three: a texture-unit page fault at
+// an address that is the heap base plus garbage (once exactly the bit pattern of 1.0f), always in the main pass
+// right after the sky draw, and another in the shadow scene as a wild program counter. Waiting before every draw
+// made both vanish (0 faults in 20+ runs), as did the breadcrumbs' per-draw barrier, which is why they never showed
+// while debugging with those on. Waiting only at a change of shader, only after dispatches, only at pass starts or
+// ends, with cache invalidations alone, or with `DkBarrier_Primitives` (a bare wait-for-idle) did not.
+//
+// The mechanism is not pinned down. The leading suspect is the driver constant buffer: every draw's storage buffer
+// addresses, push constants and texture handles are written into one buffer by the command stream, and a shader
+// still running (the full-screen sky is the longest) reads them late. deko3d puts a pipeline nop before texture
+// handle updates but waits for nothing, and none at all before storage buffer updates (a nop there did not cure it).
+// Cost: about 1.6 ms of GPU time per frame on Last Pod Home, about 3 ms on the level selector.
+// `--switch-no-draw-barrier` removes it; `--switch-gpu-serialize` and its variants bisect what is needed.
+void RenderingDeviceDriverDeko3D::_order_draw(CommandBufferInfo *p_cmd) {
+	if (gpu_timing && p_cmd->current_pipeline != nullptr && !p_cmd->current_pipeline->is_compute) {
+		_note_pass_shader(p_cmd);
+	}
+	if (!order_draws || p_cmd->current_pipeline == nullptr || p_cmd->current_pipeline->is_compute) {
+		return;
+	}
+	if (!p_cmd->barrier_since_draw) {
+		dkCmdBufBarrier(p_cmd->cmd_buf, DkBarrier_Full, 0);
+	}
+	p_cmd->barrier_since_draw = false;
+}
+
+void RenderingDeviceDriverDeko3D::_note_pass_shader(CommandBufferInfo *p_cmd) {
+	const ShaderInfo *shader = p_cmd->current_pipeline != nullptr ? (const ShaderInfo *)p_cmd->current_pipeline->shader.id : nullptr;
+	if (shader == nullptr) {
+		return;
+	}
+	const String family = shader->name.trim_suffix("ShaderRD");
+	if (!p_cmd->pass_shaders.contains(family) && p_cmd->pass_shaders.length() < 60) {
+		p_cmd->pass_shaders += (p_cmd->pass_shaders.is_empty() ? "" : "+") + family;
+	}
+}
+
+void RenderingDeviceDriverDeko3D::_debug_after_dispatch(CommandBufferInfo *p_cmd) {
+	if (gpu_serialize_after_dispatch) {
+		dkCmdBufBarrier(p_cmd->cmd_buf, DkBarrier_Full, 0);
+	}
+}
+
+void RenderingDeviceDriverDeko3D::_trace_draw_geometry(CommandBufferInfo *p_cmd, bool p_indexed, uint32_t p_count, uint32_t p_instances, uint32_t p_first, int32_t p_vertex_offset, uint32_t p_first_instance) {
+	if (!trace_draws || p_cmd->current_framebuffer == nullptr || p_cmd->current_framebuffer->width < gpu_serialize_min_width || p_cmd->current_framebuffer->width > gpu_serialize_max_width) {
+		return;
+	}
+	const VertexFormatInfo *format = p_cmd->current_pipeline != nullptr && p_cmd->current_pipeline->vertex_format.id != 0 ? (const VertexFormatInfo *)p_cmd->current_pipeline->vertex_format.id : nullptr;
+	print_line(vformat("Switch: draw trace:   %s count %d instances %d first %d vertex offset %d first instance %d, vtx 0x%x idx 0x%x%s, %d attribs, %d buffers, %d sets",
+			p_indexed ? "indexed" : "plain", p_count, p_instances, p_first, p_vertex_offset, p_first_instance, p_cmd->last_vtx_addr, p_cmd->last_idx_addr, p_cmd->last_idx_32 ? " (u32)" : " (u16)",
+			(int)(format != nullptr ? format->attribs.size() : 0), (int)(format != nullptr ? format->buffers.size() : 0), (int)p_cmd->descriptor_sets.size()));
+	// What the draw's shader will read as per-draw data: the push constants, and the start of each bound storage buffer.
+	if (p_cmd->push_cpu_addr != nullptr) {
+		const uint32_t *push = (const uint32_t *)(p_cmd->push_cpu_addr + p_cmd->push_current);
+		print_line(vformat("Switch: draw trace:   push %08x %08x %08x %08x %08x %08x %08x %08x", push[0], push[1], push[2], push[3], push[4], push[5], push[6], push[7]));
+	}
+	for (uint32_t slot = 0; slot < 16; slot++) {
+		const DkBufExtents &extents = p_cmd->bound_ssbo[slot];
+		if (extents.addr == 0 || slot == CommandBufferInfo::PUSH_CONSTANT_SLOT) {
+			continue;
+		}
+		const uint32_t *words = (const uint32_t *)_cpu_pointer_for_gpu(extents.addr);
+		print_line(vformat("Switch: draw trace:   ssbo %d at 0x%x (%d bytes): %08x %08x %08x %08x", slot, extents.addr, extents.size,
+				words != nullptr ? words[0] : 0u, words != nullptr ? words[1] : 0u, words != nullptr ? words[2] : 0u, words != nullptr ? words[3] : 0u));
+	}
+}
+
 bool RenderingDeviceDriverDeko3D::_debug_skip_draw(CommandBufferInfo *p_cmd) {
-	if (gpu_serialize) {
-		dkCmdBufBarrier(p_cmd->cmd_buf, DkBarrier_Full,
-				DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+	const bool is_compute = p_cmd->current_pipeline != nullptr && p_cmd->current_pipeline->is_compute;
+	bool selected = true;
+	if (!gpu_serialize_shaders.is_empty()) {
+		selected = false;
+		const ShaderInfo *current_shader = p_cmd->current_pipeline != nullptr ? (const ShaderInfo *)p_cmd->current_pipeline->shader.id : nullptr;
+		for (const String &name : gpu_serialize_shaders) {
+			selected = selected || (current_shader != nullptr && current_shader->name.contains(name));
+		}
+	}
+	if (selected && !is_compute && p_cmd->current_framebuffer != nullptr) {
+		selected = p_cmd->current_framebuffer->width >= gpu_serialize_min_width && p_cmd->current_framebuffer->width <= gpu_serialize_max_width;
+	}
+	if (trace_draws && p_cmd->current_pipeline != nullptr && (is_compute || (p_cmd->current_framebuffer != nullptr && p_cmd->current_framebuffer->width >= gpu_serialize_min_width && p_cmd->current_framebuffer->width <= gpu_serialize_max_width))) {
+		const ShaderInfo *traced = (const ShaderInfo *)p_cmd->current_pipeline->shader.id;
+		const FramebufferInfo *target = p_cmd->current_framebuffer;
+		print_line(vformat("Switch: draw trace: pass %d %s %d %s/%x target %dx%d", trace_draw_pass, is_compute ? "dispatch" : "draw", p_cmd->pass_draw_index,
+				traced != nullptr ? traced->name : String("?"), (uint64_t)p_cmd->current_pipeline, target != nullptr ? target->width : 0, target != nullptr ? target->height : 0));
+	}
+	if (!is_compute) {
+		const uint32_t draw_index = p_cmd->pass_draw_index++;
+		selected = selected && draw_index >= gpu_serialize_first_draw && draw_index <= gpu_serialize_last_draw;
+	}
+	if (selected && (is_compute ? gpu_serialize_dispatches : gpu_serialize_draws)) {
+		dkCmdBufBarrier(p_cmd->cmd_buf, gpu_serialize_barrier ? gpu_serialize_barrier_mode : DkBarrier_None, gpu_serialize_invalidate);
 	}
 	if (debug_skip_shaders.is_empty() || p_cmd->current_pipeline == nullptr) {
 		return false;
@@ -802,8 +895,55 @@ Error RenderingDeviceDriverDeko3D::initialize(uint32_t p_device_index, uint32_t 
 
 	frame_count = CLAMP(p_frame_count, 1u, (uint32_t)Deko3DCommon::MAX_FRAMES);
 	gpu_timing = OS::get_singleton()->get_cmdline_args().find("--switch-gpu-timing") != nullptr;
-	gpu_breadcrumbs = OS::get_singleton()->get_cmdline_args().find("--switch-gpu-breadcrumbs") != nullptr;
-	gpu_serialize = OS::get_singleton()->get_cmdline_args().find("--switch-gpu-serialize") != nullptr;
+	for (const String &arg : OS::get_singleton()->get_cmdline_args()) {
+		if (arg.begins_with("--switch-gpu-timing-passes=")) {
+			timing_pass_report_count = (uint32_t)arg.trim_prefix("--switch-gpu-timing-passes=").to_int();
+		}
+	}
+	gpu_breadcrumbs_lite = OS::get_singleton()->get_cmdline_args().find("--switch-gpu-breadcrumbs=lite") != nullptr;
+	gpu_breadcrumbs = gpu_breadcrumbs_lite || OS::get_singleton()->get_cmdline_args().find("--switch-gpu-breadcrumbs") != nullptr;
+	for (const String &arg : OS::get_singleton()->get_cmdline_args()) {
+		if (arg.begins_with("--switch-gpu-serialize-draw=")) {
+			const String range = arg.trim_prefix("--switch-gpu-serialize-draw=");
+			gpu_serialize_first_draw = range.get_slice("-", 0).to_int();
+			gpu_serialize_last_draw = range.get_slice_count("-") > 1 ? (uint32_t)range.get_slice("-", 1).to_int() : gpu_serialize_first_draw;
+			continue;
+		}
+		if (arg.begins_with("--switch-gpu-serialize-size=")) {
+			const String range = arg.trim_prefix("--switch-gpu-serialize-size=");
+			gpu_serialize_min_width = range.get_slice("-", 0).to_int();
+			gpu_serialize_max_width = range.get_slice_count("-") > 1 ? (uint32_t)range.get_slice("-", 1).to_int() : UINT32_MAX;
+			continue;
+		}
+		if (arg.begins_with("--switch-gpu-serialize-shader=")) {
+			gpu_serialize_shaders = arg.trim_prefix("--switch-gpu-serialize-shader=").split(",", false);
+			continue;
+		}
+		if (arg.begins_with("--switch-gpu-serialize")) {
+			// --switch-gpu-serialize[=draw|compute][:BLDIS]
+			String mode = arg.trim_prefix("--switch-gpu-serialize").trim_prefix("=");
+			if (mode.contains(":")) {
+				const String letters = mode.get_slice(":", 1);
+				mode = mode.get_slice(":", 0);
+				gpu_serialize_barrier = letters.contains("B") || letters.contains("F") || letters.contains("P");
+				gpu_serialize_barrier_mode = letters.contains("F") ? DkBarrier_Fragments : (letters.contains("P") ? DkBarrier_Primitives : DkBarrier_Full);
+				gpu_serialize_invalidate = (letters.contains("L") ? DkInvalidateFlags_L2Cache : 0) | (letters.contains("D") ? DkInvalidateFlags_Descriptors : 0) | (letters.contains("I") ? DkInvalidateFlags_Image : 0) | (letters.contains("S") ? DkInvalidateFlags_Shader : 0);
+			}
+			if (mode == "pass") {
+				gpu_serialize_pass_begin = true;
+				continue;
+			}
+			if (mode == "after-compute") {
+				gpu_serialize_after_dispatch = true;
+				continue;
+			}
+			gpu_serialize_draws = gpu_serialize_draws || mode != "compute";
+			gpu_serialize_dispatches = gpu_serialize_dispatches || mode != "draw";
+		}
+	}
+	trace_draws = OS::get_singleton()->get_cmdline_args().find("--switch-trace-draws") != nullptr;
+	order_draws = OS::get_singleton()->get_cmdline_args().find("--switch-no-draw-barrier") == nullptr;
+	gpu_serialize = gpu_serialize_draws || gpu_serialize_dispatches || gpu_serialize_after_dispatch || gpu_serialize_pass_begin;
 	debug_compute_texture_override = OS::get_singleton()->get_cmdline_args().find("--switch-debug-compute-texture-override") != nullptr;
 	if (debug_compute_texture_override) {
 		print_line("Switch: compute texture bindings all point at one 2D texture (--switch-debug-compute-texture-override).");
@@ -1756,8 +1896,19 @@ Error RenderingDeviceDriverDeko3D::command_queue_execute_and_present(CommandQueu
 				print_line(vformat("Switch: %.1f ms per frame: GPU busy %.1f ms, CPU blocked on fences %.1f ms, on swapchain acquire %.1f ms.",
 						frame_ms, timing_gpu_busy_ns / 1000000.0 / timing_frames, timing_gpu_wait_usec / 1000.0 / timing_frames,
 						timing_acquire_usec / 1000.0 / timing_frames));
-				// The most expensive render passes, by their position in the frame.
-				for (int rank = 0; rank < 8; rank++) {
+				// The most expensive render passes, by their position in the frame (all of them, in order, with
+				// `--switch-gpu-timing-passes=0`).
+				if (timing_pass_report_count == 0) {
+					double total = 0;
+					for (uint32_t p = 0; p < TIMED_PASSES; p++) {
+						if (timing_pass_ns[p] > 0) {
+							total += timing_pass_ns[p] / 1000000.0 / timing_frames;
+							print_line(vformat("Switch:   pass %d (%s): %.2f ms", p, timing_pass_label[p], timing_pass_ns[p] / 1000000.0 / timing_frames));
+						}
+					}
+					print_line(vformat("Switch:   passes total %.2f ms", total));
+				}
+				for (uint32_t rank = 0; timing_pass_report_count != 0 && rank < timing_pass_report_count; rank++) {
 					int best = -1;
 					for (uint32_t p = 0; p < TIMED_PASSES; p++) {
 						if (timing_pass_ns[p] > 0 && (best < 0 || timing_pass_ns[p] > timing_pass_ns[best])) {
@@ -2929,6 +3080,12 @@ void RenderingDeviceDriverDeko3D::command_begin_render_pass(CommandBufferID p_cm
 	RenderPassInfo *render_pass = (RenderPassInfo *)p_render_pass.id;
 	ERR_FAIL_NULL(cmd);
 	_flush_upload_barrier(cmd);
+	cmd->pass_draw_index = 0;
+	cmd->pass_shaders = String();
+	trace_draw_pass++;
+	if (gpu_serialize_pass_begin) {
+		dkCmdBufBarrier(cmd->cmd_buf, gpu_serialize_barrier ? DkBarrier_Full : DkBarrier_None, gpu_serialize_invalidate);
+	}
 	ERR_FAIL_NULL(framebuffer);
 	ERR_FAIL_NULL(render_pass);
 	{
@@ -3101,6 +3258,9 @@ void RenderingDeviceDriverDeko3D::command_end_render_pass(CommandBufferID p_cmd_
 	}
 
 	if (cmd->pass_timestamp_start != UINT32_MAX) {
+		if (!cmd->pass_shaders.is_empty() && cmd->pass_ordinal < TIMED_PASSES) {
+			timing_pass_label[cmd->pass_ordinal] += " " + cmd->pass_shaders;
+		}
 		const uint32_t end = _timestamp_write(cmd->cmd_buf);
 		if (end != UINT32_MAX) {
 			cmd->pass_spans.push_back({ cmd->pass_timestamp_start, end, cmd->pass_ordinal });
@@ -3109,7 +3269,9 @@ void RenderingDeviceDriverDeko3D::command_end_render_pass(CommandBufferID p_cmd_
 	}
 
 	if (!cmd->crumbs.is_empty()) {
-		dkCmdBufBarrier(cmd->cmd_buf, DkBarrier_Fragments, 0); // As for draws: the pass is done when its fragments are.
+		if (!gpu_breadcrumbs_lite) {
+			dkCmdBufBarrier(cmd->cmd_buf, DkBarrier_Fragments, 0); // As for draws: the pass is done when its fragments are.
+		}
 		_crumb_report(cmd, cmd->crumbs[cmd->crumbs.size() - 1].slot + 1);
 	}
 
@@ -3295,8 +3457,10 @@ void RenderingDeviceDriverDeko3D::command_render_draw(CommandBufferID p_cmd_buff
 	if (_debug_skip_draw(cmd)) {
 		return;
 	}
+	_order_draw(cmd);
 	_bind_draw_descriptors(cmd);
 	dkCmdBufDraw(cmd->cmd_buf, Deko3DCommon::primitive(pipeline->primitive), p_vertex_count, p_instance_count, p_base_vertex, p_first_instance);
+	_trace_draw_geometry(cmd, false, p_vertex_count, p_instance_count, 0, (int32_t)p_base_vertex, p_first_instance);
 	_crumb_draw(cmd, false, p_vertex_count, p_instance_count, p_base_vertex, 0, p_first_instance);
 	if (!cmd->crumbs.is_empty()) {
 		cmd->crumbs[cmd->crumbs.size() - 1].draws++;
@@ -3316,12 +3480,14 @@ void RenderingDeviceDriverDeko3D::command_render_draw_indexed(CommandBufferID p_
 	if (_debug_skip_draw(cmd)) {
 		return;
 	}
+	_order_draw(cmd);
 	_bind_draw_descriptors(cmd);
 	// The viewport and scissor are the engine's: it sets them per draw list and per region (shadow atlas
 	// quadrants, cube faces), so resetting them to the whole framebuffer here would draw every region
 	// over the full target. A stale sample mask, on the other hand, silently discards every fragment.
 	dkCmdBufSetSampleMask(cmd->cmd_buf, 0xFFFFu);
 	dkCmdBufDrawIndexed(cmd->cmd_buf, Deko3DCommon::primitive(pipeline->primitive), p_index_count, p_instance_count, p_first_index, p_vertex_offset, p_first_instance);
+	_trace_draw_geometry(cmd, true, p_index_count, p_instance_count, p_first_index, p_vertex_offset, p_first_instance);
 	_crumb_draw(cmd, true, p_index_count, p_instance_count, p_first_index, p_vertex_offset, p_first_instance);
 	if (!cmd->crumbs.is_empty()) {
 		cmd->crumbs[cmd->crumbs.size() - 1].draws++;
@@ -3338,6 +3504,7 @@ void RenderingDeviceDriverDeko3D::command_render_draw_indexed_indirect(CommandBu
 	if (_debug_skip_draw(cmd)) {
 		return;
 	}
+	_order_draw(cmd);
 	_bind_draw_descriptors(cmd);
 	dkCmdBufDrawIndexedIndirect(cmd->cmd_buf, Deko3DCommon::primitive(cmd->current_pipeline->primitive), indirect->gpu_addr + p_offset);
 	cmd->push_fresh = true;
@@ -3356,6 +3523,7 @@ void RenderingDeviceDriverDeko3D::command_render_draw_indirect(CommandBufferID p
 	if (_debug_skip_draw(cmd)) {
 		return;
 	}
+	_order_draw(cmd);
 	_bind_draw_descriptors(cmd);
 	dkCmdBufDrawIndirect(cmd->cmd_buf, Deko3DCommon::primitive(cmd->current_pipeline->primitive), indirect->gpu_addr + p_offset);
 	cmd->push_fresh = true;
@@ -3599,6 +3767,7 @@ void RenderingDeviceDriverDeko3D::command_compute_dispatch(CommandBufferID p_cmd
 	if (_debug_skip_draw(cmd)) {
 		return;
 	}
+	_order_draw(cmd);
 	_bind_draw_descriptors(cmd);
 	if (_debug_bind_only(cmd)) {
 		cmd->push_fresh = true;
@@ -3606,6 +3775,7 @@ void RenderingDeviceDriverDeko3D::command_compute_dispatch(CommandBufferID p_cmd
 	}
 	const bool crumb = _crumb_op_begin(cmd, "dispatch", p_x_groups, p_y_groups, p_z_groups);
 	dkCmdBufDispatchCompute(cmd->cmd_buf, p_x_groups, p_y_groups, p_z_groups);
+	_debug_after_dispatch(cmd);
 	if (crumb) {
 		_crumb_op_end(cmd);
 	}
@@ -3621,9 +3791,11 @@ void RenderingDeviceDriverDeko3D::command_compute_dispatch_indirect(CommandBuffe
 	if (_debug_skip_draw(cmd)) {
 		return;
 	}
+	_order_draw(cmd);
 	_bind_draw_descriptors(cmd);
 	const bool crumb = _crumb_op_begin(cmd, "indirect dispatch");
 	dkCmdBufDispatchComputeIndirect(cmd->cmd_buf, indirect->gpu_addr + p_offset);
+	_debug_after_dispatch(cmd);
 	if (crumb) {
 		_crumb_op_end(cmd);
 	}
