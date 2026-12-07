@@ -51,12 +51,14 @@ void Dependency::deleted_notify(const RID &p_rid) {
 }
 
 Dependency::~Dependency() {
-#ifdef DEBUG_ENABLED
 	if (instances.size()) {
+#ifdef DEBUG_ENABLED
 		WARN_PRINT("Leaked instance dependency: Bug - did not call instance_notify_deleted when freeing.");
+#endif
+		// Leaked instances are destroyed after their dependencies at exit; unhook them in every build, or
+		// their trackers erase themselves from this freed dependency later.
 		for (const KeyValue<DependencyTracker *, uint32_t> &E : instances) {
 			E.key->dependencies.erase(this);
 		}
 	}
-#endif
 }
