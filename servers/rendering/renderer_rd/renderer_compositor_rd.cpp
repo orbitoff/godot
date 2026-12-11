@@ -280,8 +280,8 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 	blit.push_constant.rotation_cos = Math::cos(screen_rotation);
 	blit.push_constant.rotation_sin = Math::sin(screen_rotation);
 	blit.push_constant.src_rect[0] = 0.0;
-	blit.push_constant.src_rect[2] = 1.0;
 	blit.push_constant.src_rect[1] = 0.0;
+	blit.push_constant.src_rect[2] = 1.0;
 	blit.push_constant.src_rect[3] = 1.0;
 	blit.push_constant.dst_rect[0] = screenrect.position.x;
 	blit.push_constant.dst_rect[1] = screenrect.position.y;
