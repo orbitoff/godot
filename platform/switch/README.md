@@ -1,11 +1,36 @@
 # Godot Engine — Nintendo Switch (Horizon OS, homebrew) platform
 
-Status: **P0 scaffold complete** (builds `template_debug` / `template_release` `.nro` files).
-See `PLAN.md` for the full implementation plan.
+Status: **P0 to P7 complete**: the editor builds the pack, the template runs real projects on
+hardware with input, touch and audio (see `PLAN.md` for the phases, §33 for the open performance work).
 
 > This is an out-of-tree platform. It is not part of upstream Godot (see `PLAN.md` §2), and no
 > export templates are distributed. It builds homebrew for consoles running Atmosphère and for
 > Switch emulators that support `deko3d` NROs.
+
+## Branch and upstream policy
+
+This work lives on the `orbydot` branch, the studio's fork: upstream Godot `4.8` plus the Switch
+platform plus whatever the studio's own projects need that upstream does not provide. The branch
+rides along with upstream instead of sitting on a release: it is rebased onto the newest upstream
+commit (today the `4.8` branch, later `4.9-dev`) rather than waiting for the next stable release,
+so one change serves both the PC editor and the console template.
+
+Updating, from a clean tree:
+
+```bash
+git fetch origin
+git rebase origin/4.8                 # or origin/master once 4.9-dev opens
+platform/switch/tools/sw build --target editor
+platform/switch/tools/sw build        # editor and template must be built at the same commit
+platform/switch/tools/sw export <project> --clean   # re-bake the shaders with the new editor
+```
+
+The two builds must share a commit because the exported shaders are keyed by it (`sw export`
+refuses otherwise: the pack would not match the template). A rebase has never conflicted inside
+`platform/switch/` or `drivers/deko3d/`, which upstream does not touch; conflicts can only come
+from the small edits the port makes to shared engine files, all listed with their reason in
+`PLAN.md` §34. After an update, run a project on hardware: the closed-loop tool's scenarios are
+the quick check (`PLAN.md` §22).
 
 ## Requirements
 
