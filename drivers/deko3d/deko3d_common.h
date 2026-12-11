@@ -43,7 +43,7 @@
 //   slot  0..31   textures (combined image + sampler)
 //   slot  0.. 7   storage images
 //
-// The slot of a binding is decided at shader bake time (P5), so it is stable and known to the driver
+// The slot of a binding is decided at shader bake time (PLAN.md §3), so it is stable and known to the driver
 // without further bookkeeping.
 
 class Deko3DCommon {

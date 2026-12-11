@@ -1,9 +1,9 @@
 # Godot Engine — Nintendo Switch (Horizon OS, homebrew) platform
 
-Status: **P0 to P7 complete**: the editor builds the pack, the template runs real projects on
-hardware with input, touch and audio (see `PLAN.md` for the phases, §33 for the open performance work).
+Status: the editor builds the pack and the template runs real projects on hardware with input,
+touch and audio. `PLAN.md` holds the design notes, §7 the performance state and the open work.
 
-> This is an out-of-tree platform. It is not part of upstream Godot (see `PLAN.md` §2), and no
+> This is an out-of-tree platform. It is not part of upstream Godot (see `PLAN.md` §1), and no
 > export templates are distributed. It builds homebrew for consoles running Atmosphère and for
 > Switch emulators that support `deko3d` NROs.
 
@@ -29,8 +29,8 @@ The two builds must share a commit because the exported shaders are keyed by it 
 refuses otherwise: the pack would not match the template). A rebase has never conflicted inside
 `platform/switch/` or `drivers/deko3d/`, which upstream does not touch; conflicts can only come
 from the small edits the port makes to shared engine files, all listed with their reason in
-`PLAN.md` §34. After an update, run a project on hardware: the closed-loop tool's scenarios are
-the quick check (`PLAN.md` §22).
+`PLAN.md` §11. After an update, run a project on hardware: the closed-loop tool's scenarios are
+the quick check (see "Testing on hardware" below).
 
 ## Requirements
 
@@ -119,11 +119,10 @@ A first launch with no `.pck` and no graphics driver produces, in that file, the
 one of:
 
 - `ERROR: Unknown renderer name 'forward_plus', aborting.` - no rendering driver is built yet
-  (deko3d arrives in P2); pass `--headless --rendering-driver dummy`.
-- `ERROR: Couldn't load project data at path ...` - the `.pck` is missing (the export plugin is P3).
+  pass `--headless --rendering-driver dummy`.
+- `ERROR: Couldn't load project data at path ...` - the `.pck` is missing.
 
 Both end the process within a second or two, which is exactly the "black, then it closes" behavior.
-There is no DisplayServer yet either, so nothing would be drawn even with a valid project.
 
 ### Passing arguments without nxlink
 
@@ -194,22 +193,12 @@ executable (`godot.nro` -> `godot.pck`).
 
 ## Run
 
-There is now a real display server (`DisplayServerSwitch`) that owns a **deko3d swapchain** and presents
-a solid colour every frame, plus the built-in headless one. The RenderingDevice backend (P4) is not
-written yet, so the renderer is still `dummy`: nothing is drawn by the engine, but the swapchain, vsync,
-dock/undock and resolution switching are exercised.
+An exported game launches from a HOME menu forwarder or from hbmenu: the `.nro` next to its `.pck`.
+`args.txt` in the app folder is appended to the loader's arguments, so options can be set without
+touching the command line. Plus and Minus held together quit the engine without going through the HOME
+menu (`Switch: quit requested (Plus + Minus).`).
 
-`args.txt` for a normal run:
-
-```
---rendering-method dummy --rendering-driver dummy
-```
-
-Expected: a dark blue-grey screen at the display's refresh rate, `Switch: quit requested (Plus + Minus).`
-exiting on Plus and Minus held together. The log reports the swapchain size (the system's resolution) through
-`Switch: %s on %s, ...` diagnostics and the app-dir listing.
-
-The headless path is still available:
+The headless path is useful for isolating platform problems from rendering ones:
 
 ```bash
 # Copy bin/godot.switch.template_debug.arm64.nro to the SD card, e.g. sdmc:/switch/godot/godot.nro
@@ -318,8 +307,8 @@ pixels. Audio is 48 kHz stereo through `audren` (about 64 ms queued). Leaving fo
 
 **Plus + Minus** held together quit the engine without going through the HOME menu.
 
-Diagnostics (add to `args.txt`): `--switch-gpu-timing` (per-pass GPU timestamps every 120 frames) and
-`--switch-gpu-breadcrumbs` (on a GPU fault, the render pass and draw that started and never finished).
+Diagnostics are opt-in flags for `args.txt`, listed in `PLAN.md` §8 (per-pass GPU timing, breadcrumbs
+that name the draw a fault happened in, and the experiments used to bisect a GPU fault).
 
 ### Returning to the launcher on exit
 
@@ -340,5 +329,4 @@ from inside the app - the alternative is launching Godot from a menu that stays 
 
 ## Not implemented yet
 
-DisplayServer/window, input (libnx `hid`), audio (`audren`), export plugin, and the `deko3d`
-RenderingDevice driver. Tracked as P2…P8 in `PLAN.md`.
+The software keyboard and rumble, and the gaps listed in `PLAN.md` §9.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bakes Godot's Vulkan-flavoured GLSL into deko3d shaders (DKSH) with `uam`.
 
-This is the host side of P5: it is run at export time, never on the console.
+This is the host side of the bake chain (PLAN.md §3): run at export time, never on the console.
 
 Godot's RenderingDevice shaders are Vulkan GLSL, but `uam` drives the NVIDIA OpenGL
 compiler and rejects Vulkan-only syntax. Rewrites applied before compiling:
