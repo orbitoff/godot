@@ -15,14 +15,16 @@ rides along with upstream instead of sitting on a release: it is rebased onto th
 commit (today the `4.8` branch, later `4.9-dev`) rather than waiting for the next stable release,
 so one change serves both the PC editor and the console template.
 
-Updating, from a clean tree:
+The remotes are `origin` (`orbitoff/godot`, the studio's fork, where `orbydot` is pushed) and
+`upstream` (`godotengine/godot`). Updating, from a clean tree:
 
 ```bash
-git fetch origin
-git rebase origin/4.8                 # or origin/master once 4.9-dev opens
+git fetch upstream
+git rebase upstream/4.8               # or upstream/master once 4.9-dev opens
 platform/switch/tools/sw build --target editor
 platform/switch/tools/sw build        # editor and template must be built at the same commit
 platform/switch/tools/sw export <project> --clean   # re-bake the shaders with the new editor
+git push --force-with-lease origin orbydot          # a rebase rewrites history
 ```
 
 The two builds must share a commit because the exported shaders are keyed by it (`sw export`
